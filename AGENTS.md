@@ -2,7 +2,7 @@
 
 ## 1. 언어 및 자율 실행 원칙
 - 모든 설명과 보고는 **한국어**로 10줄 이내로 간결하게 작성한다.
-- 워크스페이스 내 코드 수정, `scripts/build.ps1`, 테스트 실행은 중간 승인 질문 없이 자율적으로 진행한다.
+- 워크스페이스 내 코드 수정, 빌드, 테스트, 커밋, 푸시는 중간 승인 질문 없이 자율적으로 진행한다. `--force`는 금지한다.
 - 변경 폭이 크거나 사전 확인이 필요한 구간은 직전 정상 상태를 `git commit`(원격 설정 시 `git push`, `--force` 금지)으로 백업한 뒤 계속 진행한다.
 - **개발 PC 절대 보호:** 실제 IP/DNS/NIC 변경(`netsh`, `Set-NetIP*`, `Disable-NetAdapter`), 컴퓨터명/작업그룹 변경(`Rename-Computer`, `Add-Computer`), 실제 재부팅, 워크스페이스 외부 삭제는 절대 실행하지 않는다.
 
@@ -13,7 +13,7 @@
   - `dist/Asan_PC_NetConfig.bat` (빌드 결과물)
 
 ## 3. 절대 준수 기술·보안·도메인 제약
-- **Zero USB Write & 흔적 제거:** USB·공유폴더(원본 경로)에 1바이트도 쓰지 않는다. 스테이징은 로컬 `C:\Users\Public\AsanNetCfg`(폴백 `%TEMP%\AsanNetCfg`)만 사용하고 정상 종료 시 완전 삭제한다. 내장 DB는 디스크에 풀지 않고 RAM(`MemoryStream` + `GZipStream`)에서만 해제한다.
+- **Zero USB Write & 흔적 제거:** USB·공유폴더(원본 경로)에 1바이트도 쓰지 않는다. 스테이징은 로컬 `C:\Users\Public\AsanNetCfg`만 사용하고 정상 종료 시 완전 삭제한다. 내장 DB는 디스크에 풀지 않고 RAM(`MemoryStream` + `GZipStream`)에서만 해제한다.
 - **배치 헤더(`src/launcher.bat`):** Pure ASCII, CRLF, 캐럿(`^`)·파이프(`|`) 금지, `rem` 내 `.csv`/`&` 금지, 마커 분할 결합(`'##__POWERSHELL_'+'PAYLOAD__'`, `'##__EMBEDDED_'+'ASSET_DB__'`). 최종 배포 `.bat`은 **UTF-8(No BOM) + CRLF**.
 - **PowerShell 5.1 / C# 5.0 엄격 호환:**
   - `New-Object Type($arg)` 금지(반드시 `-ArgumentList`), `Import-Csv -LiteralPath` 금지, PS 7+ 문법(`?:`, `??`, `&&`, `||`, `-AsByteStream`) 금지.
