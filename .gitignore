@@ -1,0 +1,6 @@
+﻿dist/
+*.log
+AsanNetBackup_*.json
+.handoff/
+# 주의: 병원 자산/IP가 포함된 data/Asan_AssetDB.csv를 원격에 올릴 때는 반드시 Private 레포만 사용하거나 아래 주석을 해제해 제외하세요.
+# data/Asan_AssetDB.csv

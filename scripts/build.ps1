@@ -1,0 +1,239 @@
+# ============================================================================
+# Asan_PC_NetConfig Single-File (.bat) Builder & PS 5.1 Static Validator
+# (100% Pure ASCII so Windows PowerShell 5.1 never fails on UTF-8 without BOM)
+#
+# Usage:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -EmbedDb
+# ============================================================================
+param(
+    [string]$ProjectRoot = '',
+    [string]$OutputPath  = '',
+    [switch]$EmbedDb
+)
+
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
+    $ProjectRoot = Split-Path -Parent $PSScriptRoot
+}
+if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+    $OutputPath = Join-Path $ProjectRoot 'dist\Asan_PC_NetConfig.bat'
+}
+
+$srcDir       = Join-Path $ProjectRoot 'src'
+$dataCsv      = Join-Path $ProjectRoot 'data\Asan_AssetDB.csv'
+$launcherPath = Join-Path $srcDir 'launcher.bat'
+
+if (-not (Test-Path -LiteralPath $launcherPath)) {
+    throw "Required launcher file not found: $launcherPath"
+}
+
+$moduleOrder = @(
+    '00_config.ps1',
+    '10_db_engine.ps1',
+    '20_netclient6.ps1',
+    '30_network_wifi.ps1',
+    '40_ipv4_3062.ps1',
+    '50_workflows.ps1'
+)
+
+function Normalize-CrLf {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $t = $Text.TrimStart([char]0xFEFF)
+    $t = $t -replace "`r`n", "`n"
+    $t = $t -replace "`r", "`n"
+    return ($t -replace "`n", "`r`n")
+}
+
+function Strip-PsStringsAndComments {
+    param([string]$Code)
+    $sb = New-Object System.Text.StringBuilder
+    $i = 0
+    $n = $Code.Length
+    while ($i -lt $n) {
+        $ch = $Code[$i]
+        if ($ch -eq '#') {
+            while ($i -lt $n -and $Code[$i] -ne "`n") { $i++ }
+        } elseif ($ch -eq "'") {
+            $i++
+            while ($i -lt $n) {
+                if ($Code[$i] -eq "'") {
+                    if (($i + 1) -lt $n -and $Code[$i + 1] -eq "'") { $i += 2; continue }
+                    $i++
+                    break
+                }
+                $i++
+            }
+        } elseif ($ch -eq '"') {
+            $i++
+            while ($i -lt $n) {
+                if ($Code[$i] -eq '`' -and ($i + 1) -lt $n) { $i += 2; continue }
+                if ($Code[$i] -eq '"') { $i++; break }
+                $i++
+            }
+        } else {
+            [void]$sb.Append($ch)
+            $i++
+        }
+    }
+    return $sb.ToString()
+}
+
+# ============================================================================
+# 1. Validate Section 1 (Pure ASCII Batch Launcher)
+# ============================================================================
+$launcherRaw = Normalize-CrLf -Text ([IO.File]::ReadAllText($launcherPath, [Text.Encoding]::UTF8))
+
+for ($idx = 0; $idx -lt $launcherRaw.Length; $idx++) {
+    if ([int]$launcherRaw[$idx] -gt 127) {
+        throw "Non-ASCII character found in launcher.bat at index $idx. Batch header must be Pure ASCII."
+    }
+}
+if ($launcherRaw.Contains('^')) {
+    throw 'Caret (^) line continuation found in launcher.bat. Keep commands on single lines.'
+}
+if ($launcherRaw.Contains('|')) {
+    throw 'Pipe (|) character found in launcher.bat. Remove pipes to avoid CMD parsing issues.'
+}
+
+$hdrLines = $launcherRaw -split "`r`n"
+for ($li = 0; $li -lt $hdrLines.Length; $li++) {
+    $line   = $hdrLines[$li]
+    $qCount = ($line.ToCharArray() | Where-Object { $_ -eq '"' }).Count
+    if (($qCount % 2) -ne 0) {
+        throw "Odd number of double quotes on launcher.bat line $($li + 1): $line"
+    }
+    if ($line -match '(?i)^\s*rem\b' -and $line -match '(?i)\.csv|&') {
+        throw "Forbidden token (.csv or &) inside rem comment on launcher.bat line $($li + 1): $line"
+    }
+}
+
+# ============================================================================
+# 2. Merge Section 2 (PowerShell 5.1 Modules) & Static Validation
+# ============================================================================
+$psBuilder     = New-Object System.Text.StringBuilder
+$loadedModules = New-Object System.Collections.Generic.List[string]
+
+foreach ($mod in $moduleOrder) {
+    $modPath = Join-Path $srcDir $mod
+    if (-not (Test-Path -LiteralPath $modPath)) {
+        if ($mod -eq '20_netclient6.ps1') {
+            Write-Host "  [INFO] Optional module not present yet (skipped): $mod" -ForegroundColor DarkGray
+            continue
+        }
+        throw "Required module file not found: $modPath"
+    }
+    $modText = Normalize-CrLf -Text ([IO.File]::ReadAllText($modPath, [Text.Encoding]::UTF8))
+    [void]$psBuilder.AppendLine($modText.TrimEnd())
+    [void]$psBuilder.AppendLine('')
+    $loadedModules.Add($mod)
+}
+
+$psPayload = $psBuilder.ToString()
+
+# Official PowerShell 5.1 AST syntax check
+$parseTokens = $null
+$parseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput($psPayload, [ref]$parseTokens, [ref]$parseErrors)
+if ($parseErrors -and $parseErrors.Count -gt 0) {
+    foreach ($pe in $parseErrors) {
+        Write-Host "  [SYNTAX ERROR] Line $($pe.Extent.StartLineNumber): $($pe.Message)" -ForegroundColor Red
+    }
+    throw "Build aborted: $($parseErrors.Count) PowerShell syntax error(s) found."
+}
+
+# PowerShell 5.1 forbidden pattern checks
+if ($psPayload -match 'New-Object\s+\S+\(') {
+    throw "Forbidden PS 5.1 pattern detected: 'New-Object Type(arg)'. Use '-ArgumentList' instead."
+}
+if ($psPayload -match 'Import-Csv[^\r\n]*-LiteralPath') {
+    throw "Forbidden PS 5.1 pattern detected: 'Import-Csv -LiteralPath' is unsupported in PS 5.1."
+}
+
+$stripped = Strip-PsStringsAndComments -Code $psPayload
+$bDiff = ($stripped.ToCharArray() | Where-Object { $_ -eq '{' }).Count - ($stripped.ToCharArray() | Where-Object { $_ -eq '}' }).Count
+$pDiff = ($stripped.ToCharArray() | Where-Object { $_ -eq '(' }).Count - ($stripped.ToCharArray() | Where-Object { $_ -eq ')' }).Count
+$kDiff = ($stripped.ToCharArray() | Where-Object { $_ -eq '[' }).Count - ($stripped.ToCharArray() | Where-Object { $_ -eq ']' }).Count
+if ($bDiff -ne 0 -or $pDiff -ne 0 -or $kDiff -ne 0) {
+    throw "Bracket balance mismatch: {=$bDiff, (=$pDiff, [=$kDiff"
+}
+
+# ============================================================================
+# 3. Assemble Section 1 + Section 2 + Optional Section 3 (GZip+Base64 DB)
+# ============================================================================
+$markerPs = '##__POWERSHELL_' + 'PAYLOAD__'
+$markerDb = '##__EMBEDDED_' + 'ASSET_DB__'
+
+$finalBuilder = New-Object System.Text.StringBuilder
+[void]$finalBuilder.Append($launcherRaw.TrimEnd())
+[void]$finalBuilder.Append("`r`n`r`n$markerPs`r`n")
+[void]$finalBuilder.Append($psPayload.TrimEnd())
+[void]$finalBuilder.Append("`r`n")
+
+$dbEmbeddedBytes = 0
+if ($EmbedDb) {
+    if (-not (Test-Path -LiteralPath $dataCsv)) {
+        throw "-EmbedDb specified, but DB file was not found: $dataCsv"
+    }
+    $csvBytes = [IO.File]::ReadAllBytes($dataCsv)
+    $ms = New-Object System.IO.MemoryStream
+    $gz = New-Object System.IO.Compression.GZipStream -ArgumentList @($ms, [System.IO.Compression.CompressionLevel]::Optimal)
+    $gz.Write($csvBytes, 0, $csvBytes.Length)
+    $gz.Dispose()
+    $gzBytes = $ms.ToArray()
+    $ms.Dispose()
+
+    $b64 = [Convert]::ToBase64String($gzBytes)
+    $dbEmbeddedBytes = $b64.Length
+    [void]$finalBuilder.Append("`r`n$markerDb`r`n")
+    for ($pos = 0; $pos -lt $b64.Length; $pos += 120) {
+        $take = [Math]::Min(120, $b64.Length - $pos)
+        [void]$finalBuilder.Append($b64.Substring($pos, $take))
+        [void]$finalBuilder.Append("`r`n")
+    }
+}
+
+# ============================================================================
+# 4. Write UTF-8 (No BOM) + CRLF and Run Post-Build Extraction Verification
+# ============================================================================
+$outDir = Split-Path -Parent $OutputPath
+if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
+    New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+}
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
+$finalText = $finalBuilder.ToString()
+[IO.File]::WriteAllText($OutputPath, $finalText, $utf8NoBom)
+
+$writtenBytes = [IO.File]::ReadAllBytes($OutputPath)
+if ($writtenBytes.Length -ge 3 -and $writtenBytes[0] -eq 0xEF -and $writtenBytes[1] -eq 0xBB -and $writtenBytes[2] -eq 0xBF) {
+    throw 'Post-build check failed: Output .bat file contains a UTF-8 BOM!'
+}
+
+$readBack = [IO.File]::ReadAllText($OutputPath, [Text.Encoding]::UTF8)
+$psIdx = $readBack.LastIndexOf($markerPs)
+if ($psIdx -lt 0) {
+    throw 'Post-build check failed: PowerShell payload marker not found.'
+}
+
+$start = $psIdx + $markerPs.Length
+$dbIdx = $readBack.LastIndexOf($markerDb)
+$extractedPs = if ($dbIdx -gt $start) { $readBack.Substring($start, $dbIdx - $start) } else { $readBack.Substring($start) }
+if ($extractedPs.Trim().Length -lt 100) {
+    throw 'Post-build check failed: Extracted PowerShell payload is unexpectedly short.'
+}
+
+Write-Host ''
+Write-Host '  [BUILD OK] Asan_PC_NetConfig single-file .bat assembled and verified.' -ForegroundColor Green
+Write-Host "   * Output File     : $OutputPath" -ForegroundColor White
+Write-Host "   * File Size       : $([Math]::Round($writtenBytes.Length / 1KB, 1)) KB ($($writtenBytes.Length) bytes)" -ForegroundColor Cyan
+Write-Host "   * Loaded Modules  : $($loadedModules -join ', ')" -ForegroundColor Gray
+if ($EmbedDb) {
+    Write-Host "   * Embedded DB     : Included (Base64 size: $([Math]::Round($dbEmbeddedBytes / 1KB, 1)) KB)" -ForegroundColor Yellow
+} else {
+    Write-Host '   * Embedded DB     : Not included (External CSV mode; pass -EmbedDb to embed)' -ForegroundColor DarkGray
+}
+Write-Host ''
