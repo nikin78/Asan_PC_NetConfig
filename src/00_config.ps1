@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 # ============================================================================
 # 아산병원 고정 표준값 및 기종 분류 설정
 # ============================================================================
-$AppVersion      = 'v6.0-step3'
+$AppVersion      = 'v6.0-rc1'
 $FixedSubnetMask = '255.255.255.0'
 $FixedPrefixLen  = 24
 $FixedDnsPrimary = '10.71.1.5'
@@ -21,7 +21,7 @@ $OldAssetRegex   = '^C\d{6}([A-Z][A-Z0-9])$'
 $NewAssetRegex   = '^C\d{6}([A-Z]\d)$'
 $RawAssetRegex   = '^C\d{6}[A-Z]\d_?$'
 
-# 스테이징 및 원본 실행 경로 복원 (읽기 전용 참조 및 향후 [U] 갱신용)
+# 스테이징 및 원본 실행 경로 복원
 $StageDir = ([string]$env:ASAN_STAGE_DIR).TrimEnd('\')
 $SelfBatPath = ([string]$env:ASAN_SELF_PATH).Trim()
 

@@ -120,10 +120,6 @@ $loadedModules = New-Object System.Collections.Generic.List[string]
 foreach ($mod in $moduleOrder) {
     $modPath = Join-Path $srcDir $mod
     if (-not (Test-Path -LiteralPath $modPath)) {
-        if ($mod -eq '20_netclient6.ps1') {
-            Write-Host "  [INFO] Optional module not present yet (skipped): $mod" -ForegroundColor DarkGray
-            continue
-        }
         throw "Required module file not found: $modPath"
     }
     $modText = Normalize-CrLf -Text ([IO.File]::ReadAllText($modPath, [Text.Encoding]::UTF8))

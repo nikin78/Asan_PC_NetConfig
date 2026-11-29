@@ -22,6 +22,15 @@ function Select-AssetDbMatch {
     }
 }
 
+function Get-PreferredOldAssetName {
+    param([string]$ComputerName, [string]$NetClientAssetId)
+    $computer = Test-AsanAssetName -Name $ComputerName
+    if ($computer.IsValidFormat) { return $computer.Normalized }
+    $netClient = Test-AsanAssetName -Name $NetClientAssetId
+    if ($netClient.IsValidFormat) { return $netClient.Normalized }
+    return $ComputerName
+}
+
 # ============================================================================
 # [1] 백업 실행 (유선/무선, Wi-Fi SSID, DHCP 여부, 실제 서브넷 자동 감지 및 로컬 저장)
 # ============================================================================
@@ -56,7 +65,9 @@ function Invoke-NetConfigBackup {
     Write-Host '   * 게이트웨이  : ' -NoNewline -ForegroundColor Gray; Write-Host "$($cur.Gateway) (실제 서브넷: $($cur.ActualSubnetMask))" -ForegroundColor White
     Write-Host '   * 기본/보조DNS: ' -NoNewline -ForegroundColor Gray; Write-Host "$FixedDnsPrimary / $FixedDnsSecond (아산 고정)" -ForegroundColor White
 
-    $dbMatch = Select-AssetDbMatch -OldId $cur.ComputerName -IpAddress $cur.IPAddress
+    $nc6 = Get-NetClient6Info
+    $backupOldId = Get-PreferredOldAssetName -ComputerName $cur.ComputerName -NetClientAssetId $nc6.NetClientAssetId
+    $dbMatch = Select-AssetDbMatch -OldId $backupOldId -IpAddress $cur.IPAddress
     if ($dbMatch.Found) {
         $r = $dbMatch.Record
         Write-Host ''
@@ -106,6 +117,13 @@ function Invoke-NetConfigBackup {
         DnsSecondary     = $FixedDnsSecond
         OldAdapter       = $cur.AdapterName
         OldMac           = $cur.MacAddress
+        NetClientAssetId   = $nc6.NetClientAssetId
+        NetClientEmpId     = $nc6.NetClientEmpId
+        NetClientUserName  = $nc6.NetClientUserName
+        NetClientDept      = if ($nc6.NetClientDept) { $nc6.NetClientDept } else { $nc6.NetClientUserDept }
+        NetClientLocation  = $nc6.NetClientLocation
+        NetClientDetailLoc = $nc6.NetClientDetailLoc
+        NetClientEquipId   = $nc6.NetClientEquipId
     }
 
     $jsonText  = $backupObj | ConvertTo-Json -Depth 4
@@ -235,6 +253,8 @@ function Invoke-NetConfigRestore {
     $oldGw          = ''
     $backupConnType = 'WIRED'
     $lookupIpOnly   = $false
+    $useNetClientId = $false
+    $bData = $null
 
     if ($selectedSrc -eq 'MANUAL_MODE') {
         $cur = Get-CurrentSystemNetInfo
@@ -282,11 +302,18 @@ function Invoke-NetConfigRestore {
         Write-Host "   * 원본 IPv4주소 : $targetIp$(if ($wasDhcp) {'  (참고: 원본은 DHCP 자동할당 상태였음)'} else {''})" -ForegroundColor White
         Write-Host "   * 백업 연결방식 : $(if ($backupConnType -eq 'WIFI') {'무선 (Wi-Fi -> 복원 시 ASAN 무선망 설치·인증 선행!)'} else {'유선 (Ethernet)'})" -ForegroundColor $(if ($backupConnType -eq 'WIFI') {'Magenta'} else {'Cyan'})
         Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
+        $preferred = Get-PreferredOldAssetName -ComputerName $origOldName -NetClientAssetId $bData.NetClientAssetId
+        if ($preferred -and $preferred -ne $origOldName -and -not (Test-AsanAssetName $origOldName).IsValidFormat) {
+            $origOldName = $preferred
+            $useNetClientId = $true
+            Write-Host "  [넷클라 관리번호] 백업된 [$preferred] 을(를) 사용합니다." -ForegroundColor Cyan
+        }
     }
 
     # 1단계: 관리번호 우선 조회. IP를 직접 입력한 경우 해당 IP로 조회.
     $lookupOldId = if ($lookupIpOnly) { '' } else { $origOldName }
-    $dbRes = Select-AssetDbMatch -OldId $lookupOldId -IpAddress $targetIp
+    $lookupIp = if (-not $useNetClientId) { $targetIp }
+    $dbRes = Select-AssetDbMatch -OldId $lookupOldId -IpAddress $lookupIp
     $dbMatchedNewId = ''
     $dbRecord = $null
 
@@ -633,6 +660,12 @@ function Invoke-NetConfigRestore {
         }
     }
 
+    $script:NetClientRegistration = [pscustomobject]@{
+        Name = $targetName
+        EmpId = [string]$bData.NetClientEmpId
+        DetailLocation = [string]$bData.NetClientDetailLoc
+    }
+    Show-NetClientRegistrationHelper -Registration $script:NetClientRegistration
     Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
     Write-Host '  [모든 설정 작업 완료]' -ForegroundColor Green
 
@@ -655,6 +688,101 @@ function Invoke-NetConfigRestore {
     } else {
         [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
     }
+}
+
+function Show-NetClientRegistrationHelper {
+    param($Registration)
+
+    if (-not $Registration) {
+        $source = Select-BackupJsonFile
+        if (-not $source) { return }
+        $backup = if ($source -is [IO.FileInfo]) {
+            try { Get-Content -LiteralPath $source.FullName -Raw -Encoding UTF8 | ConvertFrom-Json }
+            catch {
+                Write-Warning "백업 파일을 읽을 수 없습니다: $($_.Exception.Message)"
+                [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
+                return
+            }
+        }
+        $suggested = Get-PendingComputerName
+        if (-not (Test-AsanAssetName -Name $suggested).IsValidFormat) { $suggested = $env:COMPUTERNAME }
+        $name = Request-NewAssetNumber -ReasonMessage '넷클라에 등록할 신규 관리번호를 입력하세요.' -SuggestedId $suggested
+        $Registration = [pscustomobject]@{
+            Name = $name
+            EmpId = [string]$backup.NetClientEmpId
+            DetailLocation = [string]$backup.NetClientDetailLoc
+        }
+        $script:NetClientRegistration = $Registration
+    }
+
+    Write-Host "`n  [넷클라 등록 도우미]" -ForegroundColor Cyan
+    $labels = '신규 관리번호', '사번', '세부위치'
+    $values = $Registration.Name, $Registration.EmpId, $Registration.DetailLocation
+    for ($i = 0; $i -lt $labels.Count; $i++) {
+        $shown = if ($values[$i]) { $values[$i] } else { '(기록 없음)' }
+        Write-Host "   [$($i + 1)] $($labels[$i])  $shown"
+    }
+    Write-Host '  숫자 키로 복사 / Enter로 돌아가기' -ForegroundColor Gray
+    while ($true) {
+        try {
+            $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+            if ($key.VirtualKeyCode -eq 13) { return }
+            $choice = [string]$key.Character
+        } catch {
+            $choice = ([string](Read-Host '  복사할 번호 (1-3 / Enter=돌아가기)')).Trim()
+            if (-not $choice) { return }
+        }
+        if ($choice -notmatch '^[1-3]$') { continue }
+        $index = [int]$choice - 1
+        if (-not $values[$index]) {
+            Write-Host "  $($labels[$index])에 복사할 값이 없습니다." -ForegroundColor Yellow
+            continue
+        }
+        try {
+            Set-Clipboard -Value $values[$index] -ErrorAction Stop
+            Write-Host "  $($labels[$index]) 복사 완료" -ForegroundColor Green
+        } catch {
+            Write-Warning "클립보드 복사 실패: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Invoke-AssetDbUpdate {
+    Write-Host "`n  [U] 내장 자산 DB 갱신" -ForegroundColor Cyan
+    Write-Host '  정제 CSV 또는 원본 XLSX 한 개를 선택하세요. 원본 CSV는 주간과 야간 파일을 함께 지정할 수 있습니다.'
+    $paths = [Collections.Generic.List[string]]::new()
+    $prompt = '  파일 경로 (Enter=취소)'
+    while ($true) {
+        $path = ([string](Read-Host $prompt)).Trim().Trim('"')
+        if (-not $path) { break }
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or [IO.Path]::GetExtension($path) -notin '.csv', '.xlsx') {
+            Write-Warning '읽을 수 있는 CSV 또는 XLSX 파일 경로를 입력하세요.'
+            continue
+        }
+        $fullPath = (Get-Item -LiteralPath $path).FullName
+        if ($paths.Count -and [IO.Path]::GetExtension($fullPath) -ieq '.xlsx') {
+            Write-Warning 'XLSX는 단독으로 선택하세요.'
+            continue
+        }
+        if ($fullPath -notin $paths) { $paths.Add($fullPath) }
+        if ([IO.Path]::GetExtension($fullPath) -ieq '.xlsx') { break }
+        $prompt = '  추가 CSV 경로 (Enter=갱신)'
+    }
+    if (-not $paths.Count) { return }
+
+    try {
+        Write-Host '  자산 데이터를 읽는 중...' -ForegroundColor Gray
+        $records = Import-AssetDbUpdateFiles -Paths $paths.ToArray()
+        $saved = Save-AssetDbUpdate -Records $records
+        Set-AsanAssetDbRecords -Records $records
+        $script:DbSourceKind = 'UPDATED_DB'
+        $script:DbStatusText = "내장 DB 갱신됨 (총 $($records.Count)대)"
+        Write-Host "  [갱신 완료] $($saved.Path)" -ForegroundColor Green
+        if ($saved.BackupPath) { Write-Host "  원본 백업  $($saved.BackupPath)" -ForegroundColor Gray }
+    } catch {
+        Write-Warning "내장 DB 갱신 실패: $($_.Exception.Message)"
+    }
+    [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
 }
 
 # ============================================================================
@@ -759,17 +887,21 @@ try {
         Write-Host '  [3] ' -NoNewline -ForegroundColor Yellow;  Write-Host '백업 파일 없이 즉시 수동 세팅 ' -NoNewline -ForegroundColor White; Write-Host '(구 관리번호/IP로 DB 조회 가능)' -ForegroundColor Gray
         Write-Host '  [4] ' -NoNewline -ForegroundColor Magenta; Write-Host '관리번호 교체 DB 빠른 검색 ' -NoNewline -ForegroundColor White; Write-Host '(구번호 / 신번호 / IP 검색)' -ForegroundColor Gray
         Write-Host '  [B] 유선 어댑터 리셋 및 개통 Ping 점검' -ForegroundColor Cyan
+        Write-Host '  [C] 넷클라 등록 도우미' -ForegroundColor Cyan
+        Write-Host '  [U] 내장 자산 DB 갱신 (CSV / XLSX)' -ForegroundColor Cyan
         Write-Host '  [N] ' -NoNewline -ForegroundColor Blue;    Write-Host '네트워크 연결(ncpa.cpl) 바로 열기' -ForegroundColor White
         Write-Host '  [Q] ' -NoNewline -ForegroundColor Red;     Write-Host '종료 (임시 스테이징 폴더 및 DB 흔적 자동 삭제)' -ForegroundColor Gray
         Write-Host '==========================================================================' -ForegroundColor Cyan
 
-        $sel = ([string](Read-Host '  원하는 작업 번호를 선택하세요 (1-4, B, N, Q)')).Trim()
+        $sel = ([string](Read-Host '  원하는 작업 번호를 선택하세요 (1-4, B, C, U, N, Q)')).Trim()
         switch -Regex ($sel) {
             '^1$'    { Invoke-NetConfigBackup }
             '^2$'    { Invoke-NetConfigRestore }
             '^3$'    { Invoke-NetConfigRestore -ManualOnly }
             '^4$'    { Show-DbQuickLookup }
             '^B$'    { Invoke-DashboardWiredReset }
+            '^C$'    { Show-NetClientRegistrationHelper -Registration $script:NetClientRegistration }
+            '^U$'    { Invoke-AssetDbUpdate }
             '^[nN]$' { Start-Process 'ncpa.cpl' }
             '^[qQ]$' { exit 0 }
         }
