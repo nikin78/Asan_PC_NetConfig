@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 # ============================================================================
 # 아산병원 고정 표준값 및 기종 분류 설정
 # ============================================================================
-$AppVersion      = 'v6.0-rc1'
+$AppVersion      = 'v6.0.0'
 $FixedSubnetMask = '255.255.255.0'
 $FixedPrefixLen  = 24
 $FixedDnsPrimary = '10.71.1.5'
@@ -70,8 +70,9 @@ function Invoke-NativeCommandCP949 {
     $proc = $null
     try {
         $proc = [System.Diagnostics.Process]::Start($psi)
-        $stdout = $proc.StandardOutput.ReadToEnd()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderr = $proc.StandardError.ReadToEnd()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
         $proc.WaitForExit()
         $lines = @()
         if ($stdout) {

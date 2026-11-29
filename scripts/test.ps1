@@ -4,10 +4,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $EmbeddedBatPath) { $EmbeddedBatPath = Join-Path $root 'dist\Asan_PC_NetConfig.bat' }
 $EmbeddedBatPath = [IO.Path]::GetFullPath($EmbeddedBatPath)
+$script:passed = 0
 
 function Assert-Equal {
     param($Actual, $Expected, [string]$Name)
     if ($Actual -cne $Expected) { throw "$Name expected [$Expected], got [$Actual]." }
+    $script:passed++
     Write-Host "[PASS] $Name"
 }
 
@@ -26,17 +28,75 @@ foreach ($definition in $ast.EndBlock.Statements) {
     }
 }
 
+foreach ($model in 'S8', 'S9', 'D1', 'H1', 'H2', 'H7') {
+    Assert-Equal (Test-AsanAssetName "C230000$model").Category 'RECYCLE' "Model $model recycles"
+}
+foreach ($model in 'S5', 'H4', 'H5', 'H6', 'H8', 'S4', 'H0', 'HS', 'HD') {
+    Assert-Equal (Test-AsanAssetName "C230000$model").Category 'DISPOSAL' "Model $model is disposed"
+}
 Assert-Equal (Test-AsanAssetName 'C240123H3_').Category 'RECYCLE' 'C24 H3'
+Assert-Equal (Test-AsanAssetName ' c240123h3__ ').Normalized 'C240123H3' 'Trailing underscores stripped'
 Assert-Equal (Test-AsanAssetName 'C130123H3').Category 'DISPOSAL' 'C13 H3'
 Assert-Equal (Test-AsanAssetName 'C140123H3').Category 'DISPOSAL' 'C14 H3'
-Assert-Equal (Test-AsanAssetName 'C140123HD').Category 'DISPOSAL' 'HD'
+
+$versionBytes = [IO.File]::ReadAllBytes((Join-Path $root 'VERSION'))
+$version = [Text.Encoding]::ASCII.GetString($versionBytes)
+Assert-Equal ($version -cmatch '\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\r?\n)?\z') $true 'VERSION is ASCII SemVer'
+Assert-Equal $AppVersion ('v' + $version.Trim()) 'AppVersion matches VERSION'
+$launcherBytes = [IO.File]::ReadAllBytes((Join-Path $root 'src\launcher.bat'))
+Assert-Equal @($launcherBytes | Where-Object { $_ -gt 127 }).Count 0 'Launcher is pure ASCII'
+$launcher = [Text.Encoding]::ASCII.GetString($launcherBytes)
+Assert-Equal ($launcher -notmatch '(?<!\r)\n|\r(?!\n)') $true 'Launcher uses CRLF'
+Assert-Equal ($launcher -notmatch '[\^|]|(?im)^\s*rem\b.*(?:[&]|\.csv)') $true 'Launcher avoids forbidden metacharacters'
+$appVersionPattern = [regex]::Escape($AppVersion)
+Assert-Equal @([regex]::Matches($launcher, "(?m)^echo \[Asan_PC_NetConfig $appVersionPattern Startup\]")).Count 1 'Launcher startup version matches VERSION'
+foreach ($parts in @(@('##__POWERSHELL_', 'PAYLOAD__'), @('##__EMBEDDED_', 'ASSET_DB__'))) {
+    $splitMarker = "'" + $parts[0] + "'+'" + $parts[1] + "'"
+    Assert-Equal ($launcher.Contains($splitMarker) -and -not $launcher.Contains(($parts -join ''))) $true "Launcher splits $($parts[1]) marker"
+}
+
 Initialize-Nc6Win32Probe
 Assert-Equal ([bool]('Nc6Win32Probe' -as [type])) $true 'NetClient6 probe compiles with C# 5.0'
-if (-not [IO.File]::Exists('C:\Program Files (x86)\NetClient6\n6clientui.exe') -and
-    -not (Get-Process -Name n6clientui -ErrorAction SilentlyContinue)) {
-    $empty = Get-NetClient6Info
-    Assert-Equal @($empty.PSObject.Properties | Where-Object Value).Count 0 'NetClient6 missing returns empty values'
-    Assert-Equal @($empty.PSObject.Properties).Count 12 'NetClient6 empty result retains all fields'
+$compiler = New-Object System.CodeDom.Compiler.CompilerParameters
+$compiler.CompilerOptions = '/langversion:5'
+Add-Type -CompilerParameters $compiler -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class Nc6TestControls
+{
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateWindowEx(int exStyle, string className, string text,
+        int style, int x, int y, int width, int height, IntPtr parent, IntPtr id, IntPtr instance, IntPtr data);
+
+    [DllImport("user32.dll")]
+    public static extern bool DestroyWindow(IntPtr hwnd);
+
+    public static IntPtr Create(string className, string text, IntPtr parent, int id)
+    {
+        int style = parent == IntPtr.Zero ? 0 : 0x40000000;
+        IntPtr hwnd = CreateWindowEx(0, className, text, style, 0, 0, 20, 20,
+            parent, (IntPtr)id, IntPtr.Zero, IntPtr.Zero);
+        if (hwnd == IntPtr.Zero) throw new InvalidOperationException("Unable to create Win32 test control");
+        return hwnd;
+    }
+}
+'@
+$window = [Nc6TestControls]::Create('Static', '', [IntPtr]::Zero, 0)
+try {
+    $page = [Nc6TestControls]::Create('Static', '', $window, 5034)
+    $ids = [int[]]@(1087, 1053, 1061, 1063, 1089)
+    foreach ($id in $ids) {
+        [void][Nc6TestControls]::Create('Static', "Ignored-$id", $page, $id)
+        if ($id -ne 1089) { [void][Nc6TestControls]::Create('Edit', "Expected-$id", $page, $id) }
+    }
+    $found = [Nc6Win32Probe]::ReadControls($window, $ids, 2000)
+    foreach ($id in $ids[0..3]) {
+        Assert-Equal $found[$id] "Expected-$id" "Duplicate CtrlId $id reads Edit"
+    }
+    Assert-Equal ($found.ContainsKey(1089)) $false 'Static-only control is ignored'
+} finally {
+    [void][Nc6TestControls]::DestroyWindow($window)
 }
 Assert-Equal (Get-PreferredOldAssetName 'DESKTOP-TEST' 'C240123H3_') 'C240123H3' 'NetClient6 supplies a nonstandard computer name'
 Assert-Equal (Get-PreferredOldAssetName 'C140123HD' 'C240123H3') 'C140123HD' 'Standard computer name takes precedence'
@@ -50,8 +110,8 @@ $match = Find-AssetRecord -IpAddress $duplicate.Key
 Assert-Equal $match.Found $false 'Duplicate IP requires selection'
 Assert-Equal $match.Candidates.Count $duplicate.Value.Count 'All candidates returned'
 $single = @($script:AssetByIp.GetEnumerator() | Where-Object { $_.Value.Count -eq 1 })[0]
-Assert-Equal (Find-AssetRecord -IpAddress $single.Key).Record.OldID $single.Value[0].OldID 'Unique IP matched automatically'
-Assert-Equal (Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddress $duplicate.Key).Record.OldID $duplicate.Value[0].OldID 'Normalized ID takes priority over duplicate IP'
+Assert-Equal ((Find-AssetRecord -IpAddress $single.Key).Record.OldID -eq $single.Value[0].OldID) $true 'Unique IP matched automatically'
+Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddress $duplicate.Key).Record.OldID -eq $duplicate.Value[0].OldID) $true 'Normalized ID takes priority over duplicate IP'
 
 # Restrict search paths to isolated fixtures so machine CSVs do not affect precedence tests.
 & {
@@ -95,8 +155,8 @@ Assert-Equal (Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddre
 # Exercise sparse, two-row XLSX headers, shared strings and both replacement columns.
 & {
     Add-Type -AssemblyName System.IO.Compression
-    $xlsx = Join-Path ([IO.Path]::GetTempPath()) ('AsanDbTest-' + [guid]::NewGuid().ToString('N') + '.xlsx')
     $base = Join-Path $PSScriptRoot ('test-batch-' + [guid]::NewGuid().ToString('N'))
+    $xlsx = "$base.xlsx"
     $bat = "$base.bat"
     $backup = $null
     $desktopBat = "$base-desktop.bat"
@@ -201,16 +261,93 @@ Assert-Equal (Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddre
     }
 }
 
+# WMI, registry and computer identity are isolated from the development PC.
+& {
+    function Get-CimInstance { throw 'WMI unavailable' }
+    function Get-NetAdapter { throw 'NetAdapter CIM unavailable' }
+    function Get-NetIPInterface { throw 'NetTCPIP CIM unavailable' }
+    function Get-NetIPAddress { throw 'NetTCPIP CIM unavailable' }
+    function Get-NetIPConfiguration { throw 'NetTCPIP CIM unavailable' }
+    function Get-AsanLocalWorkgroup { $mockLocalGroup }
+    function Get-ItemProperty {
+        param($LiteralPath, $Name)
+        if ($Name -eq 'Workgroup' -and $registryGroup) { return @{ Workgroup = $registryGroup } }
+        if ($LiteralPath -like '*\Tcpip\Parameters\Interfaces\{*}') {
+            return @{ EnableDHCP = 0; IPAddress = @('192.0.2.42'); SubnetMask = @($FixedSubnetMask); DefaultGateway = @('192.0.2.1') }
+        }
+        throw 'Registry value unavailable'
+    }
+    function Get-AsanDotNetAdapters { $mockNic }
+    function Get-AsanDotNetIPv4 { $dotNet }
+    function Get-PendingComputerName { '' }
+
+    $mockNic = [pscustomobject]@{
+        ifIndex = 42; Name = 'Test Ethernet'; Status = 'Up'; DotNetAdapter = $true
+        InterfaceGuid = '852100c2-ec67-451a-a8dc-ca94e42ae999'
+    }
+    $registryGroup = 'TESTGROUP'
+    $info = Get-CurrentSystemNetInfo
+    Assert-Equal $info.Workgroup 'TESTGROUP' 'WMI failure falls back to registry workgroup'
+    Assert-Equal $info.IPAddress '192.0.2.42' 'CIM failure falls back to configured IPv4'
+    Assert-Equal $info.Gateway '192.0.2.1' 'CIM failure falls back to configured gateway'
+    Assert-Equal (Get-AsanNetAdapter -InterfaceIndex 42).Name $mockNic.Name 'NetAdapter failure falls back to .NET enumeration'
+    $mockNic.Status = 'Disconnected'
+    Assert-Equal (Get-TargetNetAdapter -PreferredType 'WIRED').Name $mockNic.Name 'A single disconnected wired adapter remains selectable'
+    $mockNic.Status = 'Up'
+
+    $registryGroup = ''
+    $info = Get-CurrentSystemNetInfo -CustomNic $mockNic
+    Assert-Equal $info.Workgroup 'WORKGROUP' 'Missing workgroup falls back to WORKGROUP'
+    $mockLocalGroup = 'NATIVEGROUP'
+    $dotNet = [pscustomobject]@{
+        IsDhcp = $true
+        Addresses = @([pscustomobject]@{ IPAddress = '192.0.2.43'; SubnetMask = '255.255.255.128' })
+        Gateway = '192.0.2.2'
+    }
+    $info = Get-CurrentSystemNetInfo -CustomNic $mockNic
+    Assert-Equal $info.Workgroup 'NATIVEGROUP' 'Read-only native workgroup takes precedence'
+    Assert-Equal $info.IPAddress '192.0.2.43' '.NET live IPv4 takes precedence'
+    Assert-Equal $info.ActualSubnetMask '255.255.255.128' '.NET subnet available under CIM failure'
+    Assert-Equal $info.Gateway '192.0.2.2' '.NET live gateway takes precedence'
+    Assert-Equal $info.IsDHCP $true '.NET reports DHCP under CIM failure'
+
+    $mockNic = $null
+    $info = Get-CurrentSystemNetInfo
+    Assert-Equal $info.ConnectionType 'UNKNOWN' 'CIM failure with no adapter stays usable'
+    Assert-Equal $info.IPAddress '0.0.0.0' 'No adapter returns default IPv4'
+
+    function Add-Computer { $calls.Add('Add'); throw 'WMI unavailable' }
+    function Rename-Computer { $calls.Add('Rename'); throw 'WMI unavailable' }
+    function Start-Process { param($FilePath) $calls.Add($FilePath) }
+    function Read-Host { $answers.Dequeue() }
+    $calls = [Collections.Generic.List[string]]::new()
+    $answers = [Collections.Generic.Queue[string]]::new()
+    $answers.Enqueue(' Y ')
+    $answers.Enqueue('')
+    Assert-Equal (Set-AsanComputerIdentity -TargetWorkgroup 'TESTGROUP' -TargetName 'ASAN-TEST') $false 'Manual identity path continues with Stop preference'
+    Assert-Equal ($calls -join ',') 'Add,Rename,sysdm.cpl' 'Failed identity changes lead to one sysdm.cpl prompt'
+}
+
+if (Get-Module -ListAvailable PSScriptAnalyzer) {
+    $critical = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.ps1' | ForEach-Object {
+        Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error
+    })
+    Assert-Equal $critical.Count 0 'PSScriptAnalyzer reports zero errors'
+} else {
+    Write-Host '[SKIP] PSScriptAnalyzer is not installed'
+}
+
 # Replace every network operation exercised below with a local mock.
-function netsh.exe {}
+function netsh.exe { throw 'Unexpected direct netsh execution.' }
 function Set-NetIPInterface {}
-function Get-NetIPAddress { [pscustomobject]@{ IPAddress = $testIp; AddressState = $script:addressStates.Dequeue() } }
+function Get-NetIPAddress { [pscustomobject]@{ IPAddress = $testIp; PrefixLength = 24; AddressState = $script:addressStates.Dequeue() } }
 function Remove-NetIPAddress {}
 function Get-NetRoute {}
 function Remove-NetRoute {}
 function New-NetIPAddress {}
 function Set-DnsClientServerAddress {}
 function Get-CimInstance {}
+function Invoke-CimMethod { throw 'Unexpected CIM write.' }
 function Set-ItemProperty {}
 function Get-AsanNetAdapter { $testNic }
 function Get-NetIPConfiguration { [pscustomobject]@{ IPv4DefaultGateway = [pscustomobject]@{ NextHop = $testGw } } }
@@ -219,7 +356,12 @@ function Get-AdapterRegistryIPv4 {
     [pscustomobject]@{ EnableDHCP = 0; IP = $testIp; Subnet = $FixedSubnetMask; Gateway = $testGw; DNS = "$FixedDnsPrimary,$FixedDnsSecond" }
 }
 function Get-WifiConnectionInfo { [pscustomobject]@{ SSID = $TargetWifiSSID; Connected = $true } }
-function Invoke-NativeCommandCP949 { throw 'Unexpected native command.' }
+function Invoke-NativeCommandCP949 {
+    param($FilePath, $Arguments)
+    if ($FilePath -ne 'netsh.exe' -or $Arguments -notmatch '^interface ipv4 .* name=42 ') { throw 'Unexpected native command.' }
+    $script:nativeCalls.Add($Arguments)
+    [pscustomobject]@{ ExitCode = 0 }
+}
 function Disable-NetAdapter { $script:steps.Add('Disable') }
 function Enable-NetAdapter { $script:steps.Add('Enable') }
 function Start-Sleep { param([int]$Milliseconds, [int]$Seconds) $script:steps.Add("Wait:$Milliseconds/$Seconds") }
@@ -229,11 +371,30 @@ $testNic = [pscustomobject]@{ ifIndex = 42; Name = 'Test Ethernet'; Status = 'Up
 $testIp = '192.0.2.42'
 $testGw = '192.0.2.1'
 $script:steps = New-Object System.Collections.Generic.List[string]
+$script:nativeCalls = New-Object System.Collections.Generic.List[string]
 $script:addressStates = New-Object System.Collections.Generic.Queue[string]
 foreach ($state in 'Preferred', 'Preferred', 'Preferred', 'Tentative', 'Duplicate') {
     $script:addressStates.Enqueue($state)
 }
 Assert-Equal (Apply-And-Verify-IPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -IsWifi $true) $false 'Tentative address is polled and duplicate IP fails verification'
+
+& {
+    function Set-NetIPInterface { throw 'CIM unavailable' }
+    function Get-NetIPAddress { throw 'CIM unavailable' }
+    function Get-NetIPConfiguration { throw 'CIM unavailable' }
+    function Get-DnsClientServerAddress { throw 'CIM unavailable' }
+    function Get-AsanDotNetIPv4 {
+        [pscustomobject]@{
+            Addresses = @([pscustomobject]@{ IPAddress = $testIp; SubnetMask = $FixedSubnetMask; AddressState = 'Preferred' })
+            Gateway = $testGw
+            Dns = @($FixedDnsPrimary, $FixedDnsSecond)
+        }
+    }
+    $script:nativeCalls.Clear()
+    Assert-Equal (Apply-And-Verify-IPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -IsWifi $true) $true 'CIM failure uses netsh apply and .NET active verification'
+    Assert-Equal $script:nativeCalls.Count 4 'netsh applies IPv4 and both DNS servers by numeric index'
+    Assert-Equal @($script:nativeCalls | Where-Object { $_ -match 'store=(?:active|persistent)$' }).Count 2 'netsh applies both policy stores'
+}
 
 $script:steps.Clear()
 $script:answers = New-Object System.Collections.Generic.Queue[string]
@@ -259,3 +420,5 @@ $script:steps.Clear()
 $script:steps.Add('Enable')
 Assert-Equal (Invoke-AsanActivationCheck -Nic $testNic -IpAddress $testIp -Gateway $testGw) $true 'Successful activation continues immediately'
 Assert-Equal ($script:steps -join ',') "Enable,$pings" 'Successful pings skip card and reset'
+
+Write-Host "[PASS TOTAL] $script:passed"

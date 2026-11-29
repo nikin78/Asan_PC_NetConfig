@@ -85,7 +85,7 @@ function Invoke-NetConfigBackup {
     Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
     Write-Host '  백업 파일을 저장할 로컬 경로를 선택하세요 (USB에는 쓰지 않습니다):' -ForegroundColor Yellow
     $desktopPath = [Environment]::GetFolderPath('Desktop')
-    $hasDriveD   = (Test-Path -LiteralPath 'D:\') -and ($null -ne (Get-PSDrive -Name 'D' -ErrorAction SilentlyContinue))
+    $hasDriveD   = Test-FixedAssetDbPath -Path 'D:\'
     Write-Host "   [1] 바탕화면   ($desktopPath)" -ForegroundColor Cyan
     Write-Host '   [2] C:\ 루트   (C:\)' -ForegroundColor Green
     if ($hasDriveD) {
@@ -128,6 +128,10 @@ function Invoke-NetConfigBackup {
 
     $jsonText  = $backupObj | ConvertTo-Json -Depth 4
     $namedFile = Join-Path $saveDir "AsanNetBackup_$($cur.ComputerName)($($cur.IPAddress)).json"
+    if (-not (Test-FixedAssetDbPath -Path $namedFile)) {
+        Write-Warning '백업을 저장하려면 고정 로컬 디스크 경로를 선택하세요.'
+        return
+    }
     $utf8Bom   = New-Object System.Text.UTF8Encoding -ArgumentList $true
     [IO.File]::WriteAllText($namedFile, $jsonText, $utf8Bom)
 
@@ -233,6 +237,54 @@ function Invoke-DashboardWiredReset {
         if (-not $check) { return }
     }
     [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
+}
+
+function Set-AsanComputerIdentity {
+    param([string]$TargetWorkgroup, [string]$TargetName)
+
+    $needReboot = $false
+    $manualRequired = $false
+    Write-Host ''
+    Write-Host "  [2/3] 작업 그룹 [$TargetWorkgroup] 설정 확인 중..." -ForegroundColor Yellow
+    try {
+        if ((Get-AsanWorkgroup) -ine $TargetWorkgroup) {
+            Add-Computer -WorkgroupName $TargetWorkgroup -ErrorAction Stop | Out-Null
+            $needReboot = $true
+            Write-Host "        -> 작업 그룹 [$TargetWorkgroup] 변경을 요청했습니다." -ForegroundColor Green
+        } else {
+            Write-Host "        -> 이미 [$TargetWorkgroup] 작업 그룹입니다." -ForegroundColor Green
+        }
+    } catch {
+        Write-Warning "작업 그룹 변경 실패: $($_.Exception.Message)"
+        $manualRequired = $true
+    }
+
+    Write-Host "  [3/3] 컴퓨터 이름 [$TargetName] 설정 확인 중..." -ForegroundColor Yellow
+    try {
+        if ($env:COMPUTERNAME -ine $TargetName -and (Get-PendingComputerName) -ine $TargetName) {
+            Rename-Computer -NewName $TargetName -Force -ErrorAction Stop | Out-Null
+            if ((Get-PendingComputerName) -ine $TargetName) { throw '레지스트리에 새 이름이 예약되지 않았습니다.' }
+        }
+        if ($env:COMPUTERNAME -ine $TargetName) { $needReboot = $true }
+    } catch {
+        Write-Warning "컴퓨터 이름 변경 실패: $($_.Exception.Message)"
+        $manualRequired = $true
+    }
+
+    if ($manualRequired) {
+        Write-Host "  시스템 속성(sysdm.cpl)의 [컴퓨터 이름] → [변경]에서 이름 [$TargetName]과 작업 그룹 [$TargetWorkgroup]을 확인하세요." -ForegroundColor Yellow
+        $answer = ([string](Read-Host '  시스템 속성을 열까요? (Y=열기 / Enter=건너뛰기)')).Trim()
+        if ($answer -ieq 'Y') {
+            try {
+                Start-Process 'sysdm.cpl' -ErrorAction Stop
+                $completed = ([string](Read-Host '  변경을 저장했습니까? (Y=저장 완료 / Enter=건너뛰기)')).Trim()
+                if ($completed -ieq 'Y') { $needReboot = $true }
+            } catch {
+                Write-Warning "시스템 속성을 열 수 없습니다. 실행 창에서 sysdm.cpl을 여세요. $($_.Exception.Message)"
+            }
+        }
+    }
+    return $needReboot
 }
 
 function Invoke-NetConfigRestore {
@@ -510,7 +562,7 @@ function Invoke-NetConfigRestore {
                 Write-Host '  [오류] 올바른 IPv4 형식(예: 172.25.152.1 또는 .254)으로 입력하세요.' -ForegroundColor Red
             }
         } elseif ($editChoice -eq '4') {
-            $allNics = Get-AllValidAdapters -TypeFilter 'ALL'
+            $allNics = @(Get-AllValidAdapters -TypeFilter 'ALL')
             if ($allNics.Count -eq 0) {
                 Write-Host '  [오류] 선택 가능한 유선/무선 물리 어댑터가 없습니다.' -ForegroundColor Red
                 Start-Sleep -Seconds 1.5
@@ -603,62 +655,7 @@ function Invoke-NetConfigRestore {
     if (-not (Invoke-AsanActivationCheck -Nic $selectedNic -IpAddress $targetIp -Gateway $targetGw -OldName $reportOldId -NewName $targetName)) { return }
 
     Write-Host ''
-    Write-Host "  [2/3] 작업 그룹(Workgroup)을 [$targetWg] (으)로 설정 중..." -ForegroundColor Yellow
-    $needReboot = $false
-    try {
-        $curWg = (Get-CimInstance Win32_ComputerSystem).Workgroup
-        if ($curWg -ine $targetWg) {
-            try {
-                Add-Computer -WorkgroupName $targetWg -ErrorAction Stop | Out-Null
-            } catch {
-                $cs = Get-CimInstance Win32_ComputerSystem
-                Invoke-CimMethod -InputObject $cs -MethodName JoinDomainOrWorkgroup -Arguments @{ Name = $targetWg } -ErrorAction Stop | Out-Null
-            }
-            Write-Host "        -> 작업 그룹 [$targetWg] 변경 완료!" -ForegroundColor Green
-            $needReboot = $true
-        } else {
-            Write-Host "        -> 이미 [$targetWg] 작업 그룹입니다." -ForegroundColor Green
-        }
-    } catch {
-        Write-Host "        -> [경고] 작업 그룹 변경 실패: $($_.Exception.Message)" -ForegroundColor Red
-    }
-
-    Write-Host "  [3/3] 컴퓨터 이름을 [$targetName] (으)로 설정 중..." -ForegroundColor Yellow
-    try {
-        if ($env:COMPUTERNAME -ine $targetName) {
-            try {
-                Rename-Computer -NewName $targetName -Force -ErrorAction Stop | Out-Null
-            } catch {
-                $cs = Get-CimInstance Win32_ComputerSystem
-                Invoke-CimMethod -InputObject $cs -MethodName Rename -Arguments @{ Name = $targetName } -ErrorAction Stop | Out-Null
-            }
-
-            # 레지스트리 예약값 사후 검증
-            $pendingChk = Get-PendingComputerName
-            if ($pendingChk -ieq $targetName) {
-                Write-Host "        -> [검증 완료] 컴퓨터 이름 [$targetName] 변경 예약이 레지스트리에 확정되었습니다!" -ForegroundColor Green
-                $needReboot = $true
-            } else {
-                Write-Host "        -> [경고!] 이름 변경 명령은 종료됐으나 레지스트리 예약값([$pendingChk])이 [$targetName] 와 일치하지 않습니다!" -ForegroundColor Red
-                $sysAns = ([string](Read-Host '           시스템 속성(sysdm.cpl)을 열어 수동으로 변경하시겠습니까? (Y=열기 / Enter=건너뛰기)')).Trim()
-                if ($sysAns -ieq 'Y') {
-                    Start-Process 'sysdm.cpl'
-                    [void](([string](Read-Host '           sysdm.cpl 에서 컴퓨터 이름 변경 후 Enter를 누르세요')).Trim())
-                    $needReboot = $true
-                }
-            }
-        } else {
-            Write-Host "        -> 이미 컴퓨터 이름이 [$targetName] 입니다." -ForegroundColor Green
-        }
-    } catch {
-        Write-Host "        -> [경고] 컴퓨터 이름 변경 실패: $($_.Exception.Message)" -ForegroundColor Red
-        $sysAns = ([string](Read-Host '           시스템 속성(sysdm.cpl)을 열어 수동으로 변경하시겠습니까? (Y=열기 / Enter=건너뛰기)')).Trim()
-        if ($sysAns -ieq 'Y') {
-            Start-Process 'sysdm.cpl'
-            [void](([string](Read-Host '           sysdm.cpl 에서 컴퓨터 이름 변경 후 Enter를 누르세요')).Trim())
-            $needReboot = $true
-        }
-    }
+    $needReboot = Set-AsanComputerIdentity -TargetWorkgroup $targetWg -TargetName $targetName
 
     $script:NetClientRegistration = [pscustomobject]@{
         Name = $targetName
@@ -669,7 +666,8 @@ function Invoke-NetConfigRestore {
     Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
     Write-Host '  [모든 설정 작업 완료]' -ForegroundColor Green
 
-    if (($selectedSrc -is [IO.FileInfo]) -and (Test-Path -LiteralPath $selectedSrc.FullName)) {
+    if (($selectedSrc -is [IO.FileInfo]) -and (Test-FixedAssetDbPath -Path $selectedSrc.FullName) -and
+        (Test-Path -LiteralPath $selectedSrc.FullName)) {
         Write-Host ''
         $delBakAns = ([string](Read-Host "  복원에 사용한 임시 백업 파일($($selectedSrc.Name))을 이 PC에서 삭제할까요? (Y=삭제 / Enter=유지)")).Trim()
         if ($delBakAns -ieq 'Y') {

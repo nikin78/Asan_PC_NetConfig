@@ -21,7 +21,7 @@ cd /d "%STAGE_DIR%" >nul 2>&1
 if /i "%~1"=="__INLINE__" goto STAGED_ENTRY
 if /i "%~1"=="__ELEVATED__" goto STAGED_ENTRY
 
-echo [Asan_PC_NetConfig Startup] %DATE% %TIME% > "%STARTLOG%"
+echo [Asan_PC_NetConfig v6.0.0 Startup] %DATE% %TIME% > "%STARTLOG%"
 echo Original: "%ORIGINAL_SELF%" >> "%STARTLOG%"
 echo StageDir: "%STAGE_DIR%" >> "%STARTLOG%"
 

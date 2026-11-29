@@ -123,9 +123,25 @@ foreach ($mod in $moduleOrder) {
         throw "Required module file not found: $modPath"
     }
     $modText = Normalize-CrLf -Text ([IO.File]::ReadAllText($modPath, [Text.Encoding]::UTF8))
+    if ($mod -eq '00_config.ps1') { $configText = $modText }
     [void]$psBuilder.AppendLine($modText.TrimEnd())
     [void]$psBuilder.AppendLine('')
     $loadedModules.Add($mod)
+}
+
+$versionPath = Join-Path $ProjectRoot 'VERSION'
+if (Test-Path -LiteralPath $versionPath) {
+    $version = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($versionPath))
+    if ($version -cnotmatch '\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\r?\n)?\z') {
+        throw 'VERSION must contain an ASCII MAJOR.MINOR.PATCH version.'
+    }
+    $expectedVersion = [regex]::Escape('v' + $version.Trim())
+    $configVersions = [regex]::Matches($configText, '(?m)^\s*\$AppVersion\s*=.*$')
+    $startupLogs = [regex]::Matches($launcherRaw, '(?m)^echo \[Asan_PC_NetConfig [^\r\n]*Startup\]')
+    if ($configVersions.Count -ne 1 -or $configVersions[0].Value -cnotmatch "^\s*\`$AppVersion\s*=\s*'$expectedVersion'\s*$" -or
+        $startupLogs.Count -ne 1 -or $startupLogs[0].Value -cnotmatch "^echo \[Asan_PC_NetConfig $expectedVersion Startup\]$") {
+        throw 'VERSION, AppVersion and the launcher startup log must match.'
+    }
 }
 
 $psPayload = $psBuilder.ToString()
@@ -174,13 +190,15 @@ if ($EmbedDb) {
     if (-not (Test-Path -LiteralPath $dataCsv)) {
         throw "-EmbedDb specified, but DB file was not found: $dataCsv"
     }
-    $csvBytes = [IO.File]::ReadAllBytes($dataCsv)
-    $ms = New-Object System.IO.MemoryStream
-    $gz = New-Object System.IO.Compression.GZipStream -ArgumentList @($ms, [System.IO.Compression.CompressionLevel]::Optimal)
-    $gz.Write($csvBytes, 0, $csvBytes.Length)
-    $gz.Dispose()
-    $gzBytes = $ms.ToArray()
-    $ms.Dispose()
+    $ms = [IO.MemoryStream]::new()
+    try {
+        $gz = [IO.Compression.GZipStream]::new($ms, [IO.Compression.CompressionLevel]::Optimal, $true)
+        try {
+            $csvStream = [IO.File]::OpenRead($dataCsv)
+            try { $csvStream.CopyTo($gz) } finally { $csvStream.Dispose() }
+        } finally { $gz.Dispose() }
+        $gzBytes = $ms.ToArray()
+    } finally { $ms.Dispose() }
 
     $b64 = [Convert]::ToBase64String($gzBytes)
     $dbEmbeddedBytes = $b64.Length
@@ -204,20 +222,22 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
 $finalText = $finalBuilder.ToString()
 [IO.File]::WriteAllText($OutputPath, $finalText, $utf8NoBom)
 
-$writtenBytes = [IO.File]::ReadAllBytes($OutputPath)
-if ($writtenBytes.Length -ge 3 -and $writtenBytes[0] -eq 0xEF -and $writtenBytes[1] -eq 0xBB -and $writtenBytes[2] -eq 0xBF) {
-    throw 'Post-build check failed: Output .bat file contains a UTF-8 BOM!'
-}
+$outputStream = [IO.File]::OpenRead($OutputPath)
+try {
+    $writtenLength = $outputStream.Length
+    if ($outputStream.ReadByte() -eq 0xEF -and $outputStream.ReadByte() -eq 0xBB -and $outputStream.ReadByte() -eq 0xBF) {
+        throw 'Post-build check failed: Output .bat file contains a UTF-8 BOM!'
+    }
+} finally { $outputStream.Dispose() }
 
-$readBack = [IO.File]::ReadAllText($OutputPath, [Text.Encoding]::UTF8)
-$psIdx = $readBack.LastIndexOf($markerPs)
+$psIdx = $finalText.LastIndexOf($markerPs)
 if ($psIdx -lt 0) {
     throw 'Post-build check failed: PowerShell payload marker not found.'
 }
 
 $start = $psIdx + $markerPs.Length
-$dbIdx = $readBack.LastIndexOf($markerDb)
-$extractedPs = if ($dbIdx -gt $start) { $readBack.Substring($start, $dbIdx - $start) } else { $readBack.Substring($start) }
+$dbIdx = $finalText.LastIndexOf($markerDb)
+$extractedPs = if ($dbIdx -gt $start) { $finalText.Substring($start, $dbIdx - $start) } else { $finalText.Substring($start) }
 if ($extractedPs.Trim().Length -lt 100) {
     throw 'Post-build check failed: Extracted PowerShell payload is unexpectedly short.'
 }
@@ -225,7 +245,7 @@ if ($extractedPs.Trim().Length -lt 100) {
 Write-Host ''
 Write-Host '  [BUILD OK] Asan_PC_NetConfig single-file .bat assembled and verified.' -ForegroundColor Green
 Write-Host "   * Output File     : $OutputPath" -ForegroundColor White
-Write-Host "   * File Size       : $([Math]::Round($writtenBytes.Length / 1KB, 1)) KB ($($writtenBytes.Length) bytes)" -ForegroundColor Cyan
+Write-Host "   * File Size       : $([Math]::Round($writtenLength / 1KB, 1)) KB ($writtenLength bytes)" -ForegroundColor Cyan
 Write-Host "   * Loaded Modules  : $($loadedModules -join ', ')" -ForegroundColor Gray
 if ($EmbedDb) {
     Write-Host "   * Embedded DB     : Included (Base64 size: $([Math]::Round($dbEmbeddedBytes / 1KB, 1)) KB)" -ForegroundColor Yellow

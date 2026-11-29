@@ -26,7 +26,10 @@ function Get-AdapterConnectionType {
 }
 
 function Get-AsanDotNetAdapters {
-    foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+    try {
+        $adapters = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+    } catch { return }
+    foreach ($adapter in $adapters) {
         if ($adapter.NetworkInterfaceType -notin @('Ethernet', 'GigabitEthernet', 'FastEthernetFx', 'FastEthernetT', 'Ethernet3Megabit', 'Wireless80211')) { continue }
         try {
             $ipv4 = $adapter.GetIPProperties().GetIPv4Properties()
@@ -57,14 +60,18 @@ function Get-AsanNetAdapter {
 function Get-AsanDotNetIPv4 {
     param($Nic)
     try {
-        $adapter = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Id -eq [string]$Nic.InterfaceGuid })[0]
+        $guid = ([string]$Nic.InterfaceGuid).Trim('{}')
+        if (-not $guid) { return }
+        $adapter = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            Where-Object { $_.Id.Trim('{}') -ieq $guid })[0]
         if ($adapter) {
             $properties = $adapter.GetIPProperties()
+            $ipv4 = $properties.GetIPv4Properties()
             return [pscustomobject]@{
+                IsDhcp = if ($ipv4) { $ipv4.IsDhcpEnabled } else { $null }
                 Addresses = @($properties.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | ForEach-Object {
                     [pscustomobject]@{
                         IPAddress = $_.Address.ToString()
-                        PrefixLength = $_.PrefixLength
                         AddressState = $_.DuplicateAddressDetectionState
                         SubnetMask = $_.IPv4Mask.ToString()
                     }
@@ -98,17 +105,17 @@ function Get-TargetNetAdapter {
     param([ValidateSet('AUTO','WIRED','WIFI')][string]$PreferredType = 'AUTO')
 
     if ($PreferredType -eq 'WIFI') {
-        $wifiNics = Get-AllValidAdapters -TypeFilter 'WIFI'
+        $wifiNics = @(Get-AllValidAdapters -TypeFilter 'WIFI')
         if ($wifiNics.Count -gt 0) { return $wifiNics[0] }
         return $null
     }
     if ($PreferredType -eq 'WIRED') {
-        $wiredNics = Get-AllValidAdapters -TypeFilter 'WIRED'
+        $wiredNics = @(Get-AllValidAdapters -TypeFilter 'WIRED')
         if ($wiredNics.Count -gt 0) { return $wiredNics[0] }
         return $null
     }
 
-    $validNics   = Get-AllValidAdapters -TypeFilter 'ALL'
+    $validNics   = @(Get-AllValidAdapters -TypeFilter 'ALL')
     $validIdxSet = @($validNics | ForEach-Object { $_.ifIndex })
 
     $activeCfg = @()
@@ -116,11 +123,15 @@ function Get-TargetNetAdapter {
         $activeCfg = @(Get-NetIPConfiguration -ErrorAction Stop | Where-Object {
             $null -ne $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' -and ($validIdxSet -contains $_.InterfaceIndex)
         })
-    } catch {}
+    } catch {
+        foreach ($candidate in $validNics) {
+            if ($candidate.Status -eq 'Up' -and (Get-AsanDotNetIPv4 -Nic $candidate).Gateway) { return $candidate }
+        }
+    }
     if ($activeCfg.Count -gt 0) {
         $wiredActive = @($activeCfg | Where-Object { (Get-AdapterConnectionType -Nic $_.NetAdapter) -eq 'WIRED' })[0]
-        if ($wiredActive) { return (Get-AsanNetAdapter -InterfaceIndex $wiredActive.InterfaceIndex) }
-        return (Get-AsanNetAdapter -InterfaceIndex $activeCfg[0].InterfaceIndex)
+        $activeIndex = if ($wiredActive) { $wiredActive.InterfaceIndex } else { $activeCfg[0].InterfaceIndex }
+        return @($validNics | Where-Object { $_.ifIndex -eq $activeIndex })[0]
     }
 
     $upNic = @($validNics | Where-Object { $_.Status -eq 'Up' })[0]
@@ -359,13 +370,15 @@ function Invoke-AsanWifiPreparation {
 # ============================================================================
 function Get-AdapterRegistryIPv4 {
     param($Nic)
-    if (-not $Nic) { return $null }
-    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($Nic.InterfaceGuid)"
-    if (-not (Test-Path -LiteralPath $regPath)) { return $null }
-    $p = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
-    $ipVal  = if ($p.IPAddress)      { (@($p.IPAddress) | Where-Object { $_ })[0] } else { '' }
-    $subVal = if ($p.SubnetMask)     { (@($p.SubnetMask) | Where-Object { $_ })[0] } else { '' }
-    $gwVal  = if ($p.DefaultGateway) { (@($p.DefaultGateway) | Where-Object { $_ })[0] } else { '' }
+    $guid = [guid]::Empty
+    if (-not $Nic -or -not [guid]::TryParse([string]$Nic.InterfaceGuid, [ref]$guid)) { return $null }
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($guid.ToString('B'))"
+    try {
+        $p = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+    } catch { return $null }
+    $ipVal  = @($p.IPAddress | Where-Object { $_ })[0]
+    $subVal = @($p.SubnetMask | Where-Object { $_ })[0]
+    $gwVal  = @($p.DefaultGateway | Where-Object { $_ })[0]
     $dnsVal = [string]$p.NameServer
     return [pscustomobject]@{
         RegPath    = $regPath
@@ -387,13 +400,63 @@ function Get-PendingComputerName {
     return ''
 }
 
-function Get-CurrentSystemNetInfo {
-    param($CustomNic = $null, [switch]$UseConfiguredGatewayOnly)
-    $workgroup = 'WORKGROUP'
+function Get-AsanLocalWorkgroup {
+    try {
+        if (-not ('AsanLocalJoinInfo' -as [type])) {
+            $compiler = New-Object System.CodeDom.Compiler.CompilerParameters
+            $compiler.CompilerOptions = '/langversion:5'
+            Add-Type -CompilerParameters $compiler -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class AsanLocalJoinInfo
+{
+    [DllImport("Netapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int NetGetJoinInformation(string server, out IntPtr name, out int status);
+
+    [DllImport("Netapi32.dll")]
+    private static extern int NetApiBufferFree(IntPtr buffer);
+
+    public static string ReadWorkgroup()
+    {
+        IntPtr name = IntPtr.Zero;
+        int status;
+        try
+        {
+            int result = NetGetJoinInformation(null, out name, out status);
+            return result == 0 && status == 2 ? Marshal.PtrToStringUni(name) : null;
+        }
+        finally
+        {
+            if (name != IntPtr.Zero) NetApiBufferFree(name);
+        }
+    }
+}
+'@
+        }
+        return [AsanLocalJoinInfo]::ReadWorkgroup()
+    } catch {}
+}
+
+function Get-AsanWorkgroup {
     try {
         $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
-        if ($cs.Workgroup) { $workgroup = [string]$cs.Workgroup }
+        if ($cs.Workgroup) { return [string]$cs.Workgroup }
+        if ($cs.PartOfDomain) { return '' }
     } catch {}
+    $localGroup = Get-AsanLocalWorkgroup
+    if ($localGroup) { return $localGroup }
+    try {
+        $settings = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters' -Name Workgroup -ErrorAction Stop
+        return ([string]$settings.Workgroup).Trim()
+    } catch {}
+    return ''
+}
+
+function Get-CurrentSystemNetInfo {
+    param($CustomNic = $null, [switch]$UseConfiguredGatewayOnly)
+    $workgroup = Get-AsanWorkgroup
+    if (-not $workgroup) { $workgroup = 'WORKGROUP' }
 
     $nic = if ($CustomNic) { $CustomNic } else { Get-TargetNetAdapter -PreferredType 'AUTO' }
     $connType  = if ($nic) { Get-AdapterConnectionType -Nic $nic } else { 'UNKNOWN' }
@@ -414,16 +477,22 @@ function Get-CurrentSystemNetInfo {
         $ipIf = $ipObj = $netCfg = $null
         try {
             $ipIf = Get-NetIPInterface -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction Stop
+        } catch {}
+        try {
             $ipObj = @(Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.IPAddress -notmatch '^169\.254\.' })[0]
+        } catch {}
+        try {
             $netCfg = Get-NetIPConfiguration -InterfaceIndex $nic.ifIndex -ErrorAction Stop
         } catch {}
         $dotNetIp = $null
-        if (-not $ipObj -or -not $netCfg) { $dotNetIp = Get-AsanDotNetIPv4 -Nic $nic }
+        if (-not $ipIf -or -not $ipObj -or -not $netCfg.IPv4DefaultGateway) { $dotNetIp = Get-AsanDotNetIPv4 -Nic $nic }
         if (-not $ipObj -and $dotNetIp) {
             $ipObj = @($dotNetIp.Addresses | Where-Object { $_.IPAddress -notmatch '^169\.254\.' })[0]
         }
         if ($ipIf) {
             $isDhcp = ([string]$ipIf.Dhcp -ieq 'Enabled')
+        } elseif ($null -ne $dotNetIp.IsDhcp) {
+            $isDhcp = $dotNetIp.IsDhcp
         }
 
         if ($ipObj) {
@@ -443,7 +512,7 @@ function Get-CurrentSystemNetInfo {
 
         $regInfo = Get-AdapterRegistryIPv4 -Nic $nic
         if ($regInfo) {
-            if (-not $ipIf) {
+            if (-not $ipIf -and $null -eq $dotNetIp.IsDhcp) {
                 $isDhcp = ($regInfo.EnableDHCP -eq 1)
             }
             if ($gw -eq '0.0.0.0' -and $regInfo.EnableDHCP -eq 0 -and (Test-ValidIPv4 -Ip $regInfo.Gateway)) {
@@ -455,7 +524,7 @@ function Get-CurrentSystemNetInfo {
             }
         }
 
-        if (-not $UseConfiguredGatewayOnly -and $gw -eq '0.0.0.0' -and $ip -match '^(\d+\.\d+\.\d+)\.\d+$') {
+        if (-not $UseConfiguredGatewayOnly -and $gw -eq '0.0.0.0' -and $ip -ne '0.0.0.0' -and $ip -match '^(\d+\.\d+\.\d+)\.\d+$') {
             $gw = "$($matches[1]).1"
         }
     }

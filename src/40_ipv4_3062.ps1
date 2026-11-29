@@ -15,8 +15,8 @@ function Set-WiredAdapterEnabled {
         } catch {}
     }
     $state = if ($Enabled) { 'ENABLED' } else { 'DISABLED' }
-    & netsh.exe interface set interface "name=$($Nic.Name)" "admin=$state" 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "netsh 어댑터 상태 변경 실패 ($state, ExitCode=$LASTEXITCODE)" }
+    $result = Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments "interface set interface name=`"$($Nic.Name)`" admin=$state"
+    if ($result.ExitCode -ne 0) { throw "netsh 어댑터 상태 변경 실패 ($state, ExitCode=$($result.ExitCode))" }
 }
 
 function Reset-WiredAdapter {
@@ -91,8 +91,9 @@ function Restart-WiredAdapterAndTestActivation {
 
 function Test-RegistryMatchesTarget {
     param($RegObj, [string]$TargetIp, [string]$TargetGw)
-    if (-not $RegObj) { return $false }
-    $dnsOk = ($RegObj.DNS -match [regex]::Escape($FixedDnsPrimary)) -and ($RegObj.DNS -match [regex]::Escape($FixedDnsSecond))
+    if (-not $RegObj -or $null -eq $RegObj.EnableDHCP) { return $false }
+    $servers = $RegObj.DNS -split '[,\s]+'
+    $dnsOk = $servers -contains $FixedDnsPrimary -and $servers -contains $FixedDnsSecond
     return ($RegObj.EnableDHCP -eq 0 -and $RegObj.IP -eq $TargetIp -and $RegObj.Subnet -eq $FixedSubnetMask -and $RegObj.Gateway -eq $TargetGw -and $dnsOk)
 }
 
@@ -111,6 +112,10 @@ function Apply-And-Verify-IPv4 {
 
     $ifIdx   = [int]$Nic.ifIndex
     $nicName = [string]$Nic.Name
+    if ($ifIdx -le 0 -or -not (Test-ValidIPv4 -Ip $TargetIp) -or -not (Test-ValidIPv4 -Ip $TargetGw)) {
+        Write-Warning '어댑터 인덱스, IPv4 주소 또는 게이트웨이가 올바르지 않습니다.'
+        return $false
+    }
 
     Write-Host "  -> [1단계] 어댑터 [$nicName (Index=$ifIdx)] 기존 DHCP 및 Active/Persistent 설정 초기화..." -ForegroundColor Yellow
     foreach ($store in @('ActiveStore', 'PersistentStore')) {
@@ -124,10 +129,19 @@ function Apply-And-Verify-IPv4 {
     Write-Host "  -> [2단계] 4중 엔진 교차 적용 (Netsh[Index] -> NetTCPIP -> WMI -> Registry 보정)..." -ForegroundColor Yellow
 
     # 엔진 1: Netsh (숫자 인터페이스 인덱스로 전달해 한글 어댑터명 인코딩 충돌 차단)
-    & netsh.exe interface ipv4 set address name=$ifIdx source=static address=$TargetIp mask=$FixedSubnetMask gateway=$TargetGw gwmetric=1 store=persistent 2>&1 | Out-Null
-    & netsh.exe interface ipv4 set address name=$ifIdx source=static address=$TargetIp mask=$FixedSubnetMask gateway=$TargetGw gwmetric=1 2>&1 | Out-Null
-    & netsh.exe interface ipv4 set dnsservers name=$ifIdx source=static address=$FixedDnsPrimary register=primary validate=no 2>&1 | Out-Null
-    & netsh.exe interface ipv4 add dnsservers name=$ifIdx address=$FixedDnsSecond index=2 validate=no 2>&1 | Out-Null
+    $addressArgs = "interface ipv4 set address name=$ifIdx source=static address=$TargetIp mask=$FixedSubnetMask gateway=$TargetGw gwmetric=1"
+    $netshCommands = @(
+        "$addressArgs store=persistent"
+        "$addressArgs store=active"
+        "interface ipv4 set dnsservers name=$ifIdx source=static address=$FixedDnsPrimary register=primary validate=no"
+        "interface ipv4 add dnsservers name=$ifIdx address=$FixedDnsSecond index=2 validate=no"
+    )
+    foreach ($arguments in $netshCommands) {
+        $result = Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments $arguments
+        if ($result.ExitCode -ne 0) {
+            Write-Warning "netsh 적용 실패 (Index=$ifIdx, ExitCode=$($result.ExitCode)). 다음 적용 단계에서 재확인합니다."
+        }
+    }
 
     # 엔진 2: NetTCPIP (ActiveStore/PersistentStore 보강)
     try {
@@ -179,8 +193,12 @@ function Apply-And-Verify-IPv4 {
         $activeAddresses = @(); $actGw = ''; $actDns = @()
         try {
             $activeAddresses = @(Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction Stop)
+        } catch {}
+        try {
             $actCfg = Get-NetIPConfiguration -InterfaceIndex $ifIdx -ErrorAction Stop
             $actGw  = if ($actCfg.IPv4DefaultGateway) { [string](@($actCfg.IPv4DefaultGateway)[0].NextHop) } else { '' }
+        } catch {}
+        try {
             $actDns = @((Get-DnsClientServerAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses)
         } catch {}
         if ($activeAddresses.Count -eq 0 -or -not $actGw -or $actDns.Count -eq 0) {
@@ -194,7 +212,8 @@ function Apply-And-Verify-IPv4 {
         $actIp = @($activeAddresses | Where-Object { $_.IPAddress -eq $TargetIp })[0]
         $ipConflict = $actIp.AddressState -eq 'Duplicate'
         if ($ipConflict) { break }
-        $actOk  = ($actIp.AddressState -eq 'Preferred' -and $actGw -eq $TargetGw -and ($actDns -contains $FixedDnsPrimary) -and ($actDns -contains $FixedDnsSecond))
+        $maskOk = $actIp.PrefixLength -eq $FixedPrefixLen -or $actIp.SubnetMask -eq $FixedSubnetMask
+        $actOk  = ($actIp.AddressState -eq 'Preferred' -and $maskOk -and $actGw -eq $TargetGw -and ($actDns -contains $FixedDnsPrimary) -and ($actDns -contains $FixedDnsSecond))
 
         if ($actOk) { break }
         if ($IsWifi -and $try -eq 3) {
