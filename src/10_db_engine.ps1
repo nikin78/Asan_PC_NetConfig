@@ -1,6 +1,5 @@
 # ============================================================================
-# 외부 DB 고속 로더 (PowerShell 5.1 100% 호환 — ReadLines 기반 0.3초대 파싱)
-# 향후 Step 3에서 단일 파일 내장 GZip+Base64 RAM 로더를 이 모듈에 결합
+# 정제 외부 CSV, 내장 DB 및 원본 CSV 로더
 # ============================================================================
 $script:AssetByOldId = @{}
 $script:AssetByIp    = @{}
@@ -44,6 +43,16 @@ function Split-CsvLineFast {
     return ,$fields.ToArray()
 }
 
+function Add-AssetIpRecord {
+    param($Record)
+    $ip = $Record.DB_IP
+    if (-not $ip) { return }
+    if (-not $script:AssetByIp.ContainsKey($ip)) {
+        $script:AssetByIp[$ip] = New-Object System.Collections.Generic.List[object]
+    }
+    $script:AssetByIp[$ip].Add($Record)
+}
+
 function Add-AssetRowsFromLines {
     param([System.Collections.Generic.IEnumerable[string]]$Lines)
 
@@ -79,7 +88,7 @@ function Add-AssetRowsFromLines {
         $cols = Split-CsvLineFast -Line $line
         if ($cols.Length -le $idxOld) { continue }
 
-        $old = $cols[$idxOld].Trim().ToUpperInvariant()
+        $old = ($cols[$idxOld].Trim().ToUpperInvariant() -replace '_+$', '')
         if (-not $old) { continue }
 
         $rawNew   = if ($idxNew -ge 0 -and $idxNew -lt $cols.Length) { $cols[$idxNew].Trim().ToUpperInvariant() } else { '' }
@@ -103,9 +112,43 @@ function Add-AssetRowsFromLines {
         }
 
         $script:AssetByOldId[$old] = $rec
-        if ($ipStr -and -not $script:AssetByIp.ContainsKey($ipStr)) {
-            $script:AssetByIp[$ipStr] = $rec
+        Add-AssetIpRecord -Record $rec
+    }
+}
+
+function Import-EmbeddedAssetDB {
+    param([string]$BatPath)
+    if (-not $BatPath) { return $false }
+
+    $marker = '##__EMBEDDED_' + 'ASSET_DB__'
+    $batReader = [IO.File]::OpenText($BatPath)
+    try {
+        $line = $batReader.ReadLine()
+        while ($null -ne $line -and $line -cne $marker) {
+            $line = $batReader.ReadLine()
         }
+        if ($null -eq $line) { return $false }
+        $compressed = [Convert]::FromBase64String($batReader.ReadToEnd())
+    } finally {
+        $batReader.Dispose()
+    }
+
+    $memory = $gzip = $csvReader = $null
+    try {
+        $memory = [IO.MemoryStream]::new($compressed, $false)
+        $gzip = [IO.Compression.GZipStream]::new($memory, [IO.Compression.CompressionMode]::Decompress, $true)
+        $csvReader = [IO.StreamReader]::new($gzip, [Text.Encoding]::UTF8, $true, 4096, $true)
+        $lines = New-Object System.Collections.Generic.List[string]
+        while ($null -ne ($line = $csvReader.ReadLine())) {
+            $lines.Add($line)
+        }
+        Add-AssetRowsFromLines -Lines $lines
+        if ($script:AssetByOldId.Count -eq 0) { throw '내장 DB에 자산 레코드가 없습니다.' }
+        return $true
+    } finally {
+        if ($csvReader) { $csvReader.Dispose() }
+        if ($gzip) { $gzip.Dispose() }
+        if ($memory) { $memory.Dispose() }
     }
 }
 
@@ -113,6 +156,7 @@ function Load-AsanAssetDB {
     $script:AssetByOldId = @{}
     $script:AssetByIp    = @{}
     $script:DbSourceKind = 'NONE'
+    $script:DbStatusText = '미연결 (수동 입력 모드)'
 
     $searchDirs = @()
     if ($StageDir -and (Test-Path -LiteralPath $StageDir)) { $searchDirs += $StageDir }
@@ -130,24 +174,42 @@ function Load-AsanAssetDB {
     $dbFile = $null
     foreach ($d in $searchDirs) {
         $cand = Join-Path $d 'Asan_AssetDB.csv'
-        if (Test-Path -LiteralPath $cand) { $dbFile = $cand; break }
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { $dbFile = $cand; break }
     }
 
     if ($dbFile) {
         try {
             $lines = [IO.File]::ReadLines($dbFile, [Text.Encoding]::UTF8)
             Add-AssetRowsFromLines -Lines $lines
+            if ($script:AssetByOldId.Count -eq 0) { throw '외부 DB에 자산 레코드가 없습니다.' }
             $mappedCnt = @($script:AssetByOldId.Values | Where-Object { $_.NewID -ne '' }).Count
             $script:DbSourceKind = 'EXTERNAL_CSV'
             $script:DbStatusText = "외부 DB 연결됨 (총 $($script:AssetByOldId.Count)대 / 교체매칭 ${mappedCnt}건)"
             return
         } catch {
-            $script:DbStatusText = "DB 로드 오류: $($_.Exception.Message)"
-            return
+            $script:AssetByOldId.Clear()
+            $script:AssetByIp.Clear()
+            $script:DbStatusText = "외부 DB 로드 오류: $($_.Exception.Message)"
+            Write-Warning $script:DbStatusText
         }
     }
 
-    # 2순위 폴백: 원본 병원 CSV (*작업대상목록*.csv) 직접 파싱
+    # 2순위: 배치 파일 내장 DB를 메모리에서 직접 해제
+    try {
+        if (Import-EmbeddedAssetDB -BatPath $SelfBatPath) {
+            $mappedCnt = @($script:AssetByOldId.Values | Where-Object { $_.NewID -ne '' }).Count
+            $script:DbSourceKind = 'EMBEDDED_DB'
+            $script:DbStatusText = "내장 DB 연결됨 (RAM / 총 $($script:AssetByOldId.Count)대 / 교체매칭 ${mappedCnt}건)"
+            return
+        }
+    } catch {
+        $script:AssetByOldId.Clear()
+        $script:AssetByIp.Clear()
+        $script:DbStatusText = "내장 DB 로드 오류: $($_.Exception.Message)"
+        Write-Warning $script:DbStatusText
+    }
+
+    # 3순위: 원본 병원 CSV (*작업대상목록*.csv) 직접 파싱
     $rawCsvs = @()
     foreach ($d in $searchDirs) {
         $found = @(Get-ChildItem -LiteralPath $d -Filter '*작업대상목록*.csv' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '사용안함' })
@@ -171,7 +233,7 @@ function Load-AsanAssetDB {
                 if (-not $colOld) { continue }
 
                 foreach ($r in $rows) {
-                    $old = ([string]$r.$colOld).Trim().ToUpperInvariant()
+                    $old = (([string]$r.$colOld).Trim().ToUpperInvariant() -replace '_+$', '')
                     if (-not $old) { continue }
                     $rawNew = if ($colNew) { ([string]$r.$colNew).Trim().ToUpperInvariant() } else { '' }
                     if ($rawNew -notmatch $RawAssetRegex) { $rawNew = '' }
@@ -196,15 +258,16 @@ function Load-AsanAssetDB {
                     if (-not $script:AssetByOldId.ContainsKey($old) -or ($cleanNew -and -not $script:AssetByOldId[$old].NewID)) {
                         $script:AssetByOldId[$old] = $rec
                     }
-                    if ($ipVal -and -not $script:AssetByIp.ContainsKey($ipVal)) {
-                        $script:AssetByIp[$ipVal] = $rec
-                    }
+                    Add-AssetIpRecord -Record $rec
                 }
             }
+            if ($script:AssetByOldId.Count -eq 0) { throw '원본 CSV에 자산 레코드가 없습니다.' }
             $mappedCnt = @($script:AssetByOldId.Values | Where-Object { $_.NewID -ne '' }).Count
             $script:DbSourceKind = 'RAW_CSV'
             $script:DbStatusText = "원본 CSV 직접 로드 (총 $($script:AssetByOldId.Count)대 / 교체매칭 ${mappedCnt}건)"
         } catch {
+            $script:AssetByOldId.Clear()
+            $script:AssetByIp.Clear()
             $script:DbStatusText = "원본 CSV 파싱 오류: $($_.Exception.Message)"
         }
     }
@@ -212,13 +275,17 @@ function Load-AsanAssetDB {
 
 function Find-AssetRecord {
     param([string]$OldId, [string]$IpAddress)
-    $u = ([string]$OldId).Trim().ToUpperInvariant()
+    $u = (([string]$OldId).Trim().ToUpperInvariant() -replace '_+$', '')
     if ($u -and $script:AssetByOldId.ContainsKey($u)) {
-        return [pscustomobject]@{ Found = $true; MatchBy = '관리번호'; Record = $script:AssetByOldId[$u] }
+        return [pscustomobject]@{ Found = $true; MatchBy = '관리번호'; Record = $script:AssetByOldId[$u]; Candidates = @() }
     }
     $ip = ([string]$IpAddress).Trim()
     if ((Test-ValidIPv4 -Ip $ip) -and $ip -ne '0.0.0.0' -and $script:AssetByIp.ContainsKey($ip)) {
-        return [pscustomobject]@{ Found = $true; MatchBy = 'IP주소'; Record = $script:AssetByIp[$ip] }
+        $records = $script:AssetByIp[$ip]
+        if ($records.Count -eq 1) {
+            return [pscustomobject]@{ Found = $true; MatchBy = 'IP주소'; Record = $records[0]; Candidates = @() }
+        }
+        return [pscustomobject]@{ Found = $false; MatchBy = 'IP주소'; Record = $null; Candidates = $records.ToArray() }
     }
-    return [pscustomobject]@{ Found = $false; MatchBy = ''; Record = $null }
+    return [pscustomobject]@{ Found = $false; MatchBy = ''; Record = $null; Candidates = @() }
 }

@@ -5,8 +5,11 @@ set "ORIGINAL_SELF=%~f0"
 set "ORIGINAL_DIR=%~dp0"
 set "STAGE_DIR=C:\Users\Public\AsanNetCfg"
 if not exist "%STAGE_DIR%" mkdir "%STAGE_DIR%" >nul 2>&1
-if not exist "%STAGE_DIR%" set "STAGE_DIR=%TEMP%\AsanNetCfg"
-if not exist "%STAGE_DIR%" mkdir "%STAGE_DIR%" >nul 2>&1
+if not exist "%STAGE_DIR%" (
+    echo [ERROR] Failed to create staging directory: "%STAGE_DIR%"
+    pause
+    exit /b 1
+)
 
 set "STAGED_SELF=%STAGE_DIR%\Asan_PC_NetConfig.bat"
 set "ORIGDIR_FILE=%STAGE_DIR%\orig_dir.txt"
@@ -18,7 +21,7 @@ cd /d "%STAGE_DIR%" >nul 2>&1
 if /i "%~1"=="__INLINE__" goto STAGED_ENTRY
 if /i "%~1"=="__ELEVATED__" goto STAGED_ENTRY
 
-echo [Asan_PC_NetConfig v6-Step1 Startup] %DATE% %TIME% > "%STARTLOG%"
+echo [Asan_PC_NetConfig Startup] %DATE% %TIME% > "%STARTLOG%"
 echo Original: "%ORIGINAL_SELF%" >> "%STARTLOG%"
 echo StageDir: "%STAGE_DIR%" >> "%STARTLOG%"
 
@@ -49,6 +52,7 @@ if errorlevel 1 (
 exit /b 0
 
 :STAGED_ENTRY
+if /i not "%~f0"=="%STAGED_SELF%" exit /b 1
 set "RUN_MODE=%~1"
 set "SELF=%~f0"
 set "ASAN_SELF_PATH=%~f0"

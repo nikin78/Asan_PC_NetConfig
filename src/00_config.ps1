@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 # ============================================================================
 # 아산병원 고정 표준값 및 기종 분류 설정
 # ============================================================================
-$AppVersion      = 'v6.0-step1'
+$AppVersion      = 'v6.0-step3'
 $FixedSubnetMask = '255.255.255.0'
 $FixedPrefixLen  = 24
 $FixedDnsPrimary = '10.71.1.5'
@@ -13,9 +13,9 @@ $TargetWifiSSID  = 'ASAN'
 $BackupServerIp  = '172.25.152.232'
 $SupportExt      = '3062'
 
-# 기종 분류 (끝 2자리 기준 — 구형 교체 대상 S4/H0/H3/HS 포함)
+# 기종 분류 (H3는 관리번호의 취득 연도에 따라 분류)
 $RecycleModels   = @('S8', 'S9', 'D1', 'H1', 'H2', 'H7')
-$DisposalModels  = @('S5', 'H4', 'H5', 'H6', 'H8', 'S4', 'H0', 'H3', 'HS')
+$DisposalModels  = @('S5', 'H4', 'H5', 'H6', 'H8', 'S4', 'H0', 'HS', 'HD')
 
 $OldAssetRegex   = '^C\d{6}([A-Z][A-Z0-9])$'
 $NewAssetRegex   = '^C\d{6}([A-Z]\d)$'
@@ -138,7 +138,10 @@ function Test-AsanAssetName {
     if ($u -match $rx) {
         $modelCode = $matches[1]
         $category = 'OTHER'
-        if ($DisposalModels -contains $modelCode) { $category = 'DISPOSAL' }
+        if ($modelCode -eq 'H3') {
+            $category = if ($u.StartsWith('C24')) { 'RECYCLE' } else { 'DISPOSAL' }
+        }
+        elseif ($DisposalModels -contains $modelCode) { $category = 'DISPOSAL' }
         elseif ($RecycleModels -contains $modelCode) { $category = 'RECYCLE' }
         return [pscustomobject]@{ IsValidFormat = $true; Normalized = $u; ModelCode = $modelCode; Category = $category }
     }

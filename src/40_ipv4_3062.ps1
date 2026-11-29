@@ -1,11 +1,93 @@
 # ============================================================================
 # IPv4 4중 강화 적용 엔진 (Numeric InterfaceIndex + NIC 리셋 + 2중 실시간 검증)
-# 향후 Step 2 구현 대상:
-#   - AddressState = Duplicate (IP 충돌) 감지 추가
-#   - 게이트웨이 / DNS(10.71.1.5) / 백업서버(172.25.152.232) Ping 개통 점검
-#   - 차단 시 내선 3062 보고 카드 (IP / MAC / 구->신 관리번호) 출력
-#   - [B] 유선 어댑터 원클릭 리셋 및 Ping 재검증 함수 추가
 # ============================================================================
+
+function Set-WiredAdapterEnabled {
+    param($Nic, [bool]$Enabled)
+    if (-not $Nic.DotNetAdapter) {
+        try {
+            if ($Enabled) {
+                $Nic | Enable-NetAdapter -Confirm:$false -ErrorAction Stop | Out-Null
+            } else {
+                $Nic | Disable-NetAdapter -Confirm:$false -ErrorAction Stop | Out-Null
+            }
+            return
+        } catch {}
+    }
+    $state = if ($Enabled) { 'ENABLED' } else { 'DISABLED' }
+    & netsh.exe interface set interface "name=$($Nic.Name)" "admin=$state" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "netsh 어댑터 상태 변경 실패 ($state, ExitCode=$LASTEXITCODE)" }
+}
+
+function Reset-WiredAdapter {
+    param($Nic)
+    if ((Get-AdapterConnectionType -Nic $Nic) -ne 'WIRED' -or (Test-IsExcludedAdapter -Nic $Nic)) {
+        Write-Warning '리셋할 유선 어댑터를 찾을 수 없습니다.'
+        return $false
+    }
+
+    Write-Host "  유선 어댑터 [$($Nic.Name)] 재시작 중..." -ForegroundColor Yellow
+    try {
+        Set-WiredAdapterEnabled -Nic $Nic -Enabled $false
+        try {
+            Start-Sleep -Milliseconds 1500
+        } finally {
+            Set-WiredAdapterEnabled -Nic $Nic -Enabled $true
+        }
+        return $true
+    } catch {
+        Write-Warning "유선 어댑터 [$($Nic.Name)] 리셋 실패: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Test-AsanActivationPing {
+    param([string]$Gateway)
+    $targets = [ordered]@{ '게이트웨이' = $Gateway; 'DNS' = $FixedDnsPrimary; '백업서버' = $BackupServerIp }
+    $allPassed = $true
+    $ping = New-Object System.Net.NetworkInformation.Ping
+    try {
+        foreach ($target in $targets.GetEnumerator()) {
+            $address = [string]$target.Value
+            $status = '주소 없음'
+            if ((Test-ValidIPv4 -Ip $address) -and $address -ne '0.0.0.0') {
+                try {
+                    $status = [string]$ping.Send($address, 1000).Status
+                } catch {
+                    $status = '전송 오류'
+                }
+            }
+            $passed = $status -eq 'Success'
+            if (-not $passed) { $allPassed = $false }
+            Write-Host "  Ping $($target.Key) ($address) - $status" -ForegroundColor $(if ($passed) { 'Green' } else { 'Yellow' })
+        }
+    } finally {
+        $ping.Dispose()
+    }
+    return $allPassed
+}
+
+function Show-Asan3062Card {
+    param($Nic, [string]$IpAddress, [string]$OldName, [string]$NewName)
+    $mac = [string]$Nic.PermanentAddress
+    if (-not $mac -or $mac -match '^([0:\-])+$') { $mac = [string]$Nic.MacAddress }
+    if (-not $mac) { $mac = '확인 필요' }
+    if (-not $OldName) { $OldName = '확인 필요' }
+    if (-not $NewName) { $NewName = '확인 필요' }
+
+    Write-Host ''
+    Write-Host "  ======================= [내선 $SupportExt 보고 카드] =======================" -ForegroundColor White -BackgroundColor DarkRed
+    Write-Host "   적용 IP         $IpAddress" -ForegroundColor Yellow
+    Write-Host "   물리 MAC 주소   $mac" -ForegroundColor Yellow
+    Write-Host "   구→신 관리번호  $OldName → $NewName" -ForegroundColor Yellow
+    Write-Host "   유지보수실(내선 $SupportExt)에 전화해 망분리 작업 MAC 등록 또는 IP 차단 해제를 요청하세요." -ForegroundColor White
+}
+
+function Restart-WiredAdapterAndTestActivation {
+    param($Nic, [string]$Gateway)
+    if (Reset-WiredAdapter -Nic $Nic) { Start-Sleep -Seconds 4 }
+    return (Test-AsanActivationPing -Gateway $Gateway)
+}
 
 function Test-RegistryMatchesTarget {
     param($RegObj, [string]$TargetIp, [string]$TargetGw)
@@ -31,13 +113,13 @@ function Apply-And-Verify-IPv4 {
     $nicName = [string]$Nic.Name
 
     Write-Host "  -> [1단계] 어댑터 [$nicName (Index=$ifIdx)] 기존 DHCP 및 Active/Persistent 설정 초기화..." -ForegroundColor Yellow
-    Set-NetIPInterface -InterfaceIndex $ifIdx -AddressFamily IPv4 -Dhcp Disabled -PolicyStore ActiveStore -ErrorAction SilentlyContinue
-    Set-NetIPInterface -InterfaceIndex $ifIdx -AddressFamily IPv4 -Dhcp Disabled -PolicyStore PersistentStore -ErrorAction SilentlyContinue
-
-    Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-    Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-    Get-NetRoute -InterfaceIndex $ifIdx -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-    Get-NetRoute -InterfaceIndex $ifIdx -DestinationPrefix '0.0.0.0/0' -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+    foreach ($store in @('ActiveStore', 'PersistentStore')) {
+        try {
+            Set-NetIPInterface -InterfaceIndex $ifIdx -AddressFamily IPv4 -Dhcp Disabled -PolicyStore $store -ErrorAction SilentlyContinue
+            Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -PolicyStore $store -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+            Get-NetRoute -InterfaceIndex $ifIdx -DestinationPrefix '0.0.0.0/0' -PolicyStore $store -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+        } catch {}
+    }
 
     Write-Host "  -> [2단계] 4중 엔진 교차 적용 (Netsh[Index] -> NetTCPIP -> WMI -> Registry 보정)..." -ForegroundColor Yellow
 
@@ -48,10 +130,12 @@ function Apply-And-Verify-IPv4 {
     & netsh.exe interface ipv4 add dnsservers name=$ifIdx address=$FixedDnsSecond index=2 validate=no 2>&1 | Out-Null
 
     # 엔진 2: NetTCPIP (ActiveStore/PersistentStore 보강)
-    $hasActIp = @(Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $TargetIp }).Count -gt 0
-    if (-not $hasActIp) {
-        try { New-NetIPAddress -InterfaceIndex $ifIdx -IPAddress $TargetIp -PrefixLength $FixedPrefixLen -DefaultGateway $TargetGw -ErrorAction SilentlyContinue | Out-Null } catch {}
-    }
+    try {
+        $hasActIp = @(Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $TargetIp }).Count -gt 0
+        if (-not $hasActIp) {
+            New-NetIPAddress -InterfaceIndex $ifIdx -IPAddress $TargetIp -PrefixLength $FixedPrefixLen -DefaultGateway $TargetGw -ErrorAction SilentlyContinue | Out-Null
+        }
+    } catch {}
     try { Set-DnsClientServerAddress -InterfaceIndex $ifIdx -ServerAddresses @($FixedDnsPrimary, $FixedDnsSecond) -ErrorAction SilentlyContinue } catch {}
 
     # 엔진 3: 레지스트리 중간 확인 후 미흡 시 WMI CIM 보강
@@ -81,28 +165,36 @@ function Apply-And-Verify-IPv4 {
 
     # 3단계: 유선은 어댑터 강제 리셋, 무선은 802.1X ASAN 인증 세션 유지 우선
     if (-not $IsWifi) {
-        Write-Host "  -> [3단계] 유선 어댑터 [$nicName] 재시작(사용 안 함 -> 사용) 및 활성화 대기 중..." -ForegroundColor Yellow
-        try {
-            Get-NetAdapter -InterfaceIndex $ifIdx -ErrorAction Stop | Disable-NetAdapter -Confirm:$false -ErrorAction Stop
-            Start-Sleep -Milliseconds 1500
-            Get-NetAdapter -InterfaceIndex $ifIdx -ErrorAction Stop | Enable-NetAdapter -Confirm:$false -ErrorAction Stop
-        } catch {
-            Write-Host "     (참고: 어댑터 재시작 건너뜀 - $($_.Exception.Message))" -ForegroundColor DarkGray
-        }
+        [void](Reset-WiredAdapter -Nic $Nic)
     } else {
         Write-Host "  -> [3단계] 무선 어댑터 [$nicName] (ASAN 인증 유지 모드) 활성 스택 반영 확인 중..." -ForegroundColor Yellow
     }
 
     # 4단계: 최대 6초 폴링 후 영구(Reg) + 활성(OS) 2중 검증
-    $nicNow = $null; $actIp = $null; $actGw = ''; $actDns = @(); $actOk = $false
+    $nicNow = $null; $actIp = $null; $actGw = ''; $actDns = @(); $actOk = $false; $ipConflict = $false
+    $activeAddresses = @()
     for ($try = 1; $try -le 6; $try++) {
         Start-Sleep -Seconds 1
-        $nicNow = Get-NetAdapter -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue
-        $actIp  = @(Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $TargetIp })[0]
-        $actCfg = Get-NetIPConfiguration -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue
-        $actGw  = if ($actCfg -and $actCfg.IPv4DefaultGateway) { [string](@($actCfg.IPv4DefaultGateway)[0].NextHop) } else { '' }
-        $actDns = @((Get-DnsClientServerAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
-        $actOk  = ($null -ne $actIp -and $actGw -eq $TargetGw -and ($actDns -contains $FixedDnsPrimary) -and ($actDns -contains $FixedDnsSecond))
+        $nicNow = Get-AsanNetAdapter -InterfaceIndex $ifIdx
+        $activeAddresses = @(); $actGw = ''; $actDns = @()
+        try {
+            $activeAddresses = @(Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction Stop)
+            $actCfg = Get-NetIPConfiguration -InterfaceIndex $ifIdx -ErrorAction Stop
+            $actGw  = if ($actCfg.IPv4DefaultGateway) { [string](@($actCfg.IPv4DefaultGateway)[0].NextHop) } else { '' }
+            $actDns = @((Get-DnsClientServerAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses)
+        } catch {}
+        if ($activeAddresses.Count -eq 0 -or -not $actGw -or $actDns.Count -eq 0) {
+            $fallback = Get-AsanDotNetIPv4 -Nic $Nic
+            if ($fallback) {
+                if ($activeAddresses.Count -eq 0) { $activeAddresses = $fallback.Addresses }
+                if (-not $actGw) { $actGw = $fallback.Gateway }
+                if ($actDns.Count -eq 0) { $actDns = $fallback.Dns }
+            }
+        }
+        $actIp = @($activeAddresses | Where-Object { $_.IPAddress -eq $TargetIp })[0]
+        $ipConflict = $actIp.AddressState -eq 'Duplicate'
+        if ($ipConflict) { break }
+        $actOk  = ($actIp.AddressState -eq 'Preferred' -and $actGw -eq $TargetGw -and ($actDns -contains $FixedDnsPrimary) -and ($actDns -contains $FixedDnsSecond))
 
         if ($actOk) { break }
         if ($IsWifi -and $try -eq 3) {
@@ -111,7 +203,7 @@ function Apply-And-Verify-IPv4 {
         if ((-not $IsWifi) -and $try -ge 2 -and $nicNow -and $nicNow.Status -eq 'Disconnected') { break }
     }
 
-    $regNow = Get-AdapterRegistryIPv4 -Nic $nicNow
+    $regNow = Get-AdapterRegistryIPv4 -Nic $Nic
     $regOk  = Test-RegistryMatchesTarget -RegObj $regNow -TargetIp $TargetIp -TargetGw $TargetGw
 
     Write-Host ''
@@ -129,15 +221,17 @@ function Apply-And-Verify-IPv4 {
     }
 
     Write-Host '   * 활성 스택(OS) : ' -NoNewline -ForegroundColor Gray
-    if ($actOk) {
+    if ($ipConflict) {
+        Write-Host "[IP 충돌] $TargetIp (AddressState = Duplicate). 해당 IP를 사용 중인 장비를 확인하세요." -ForegroundColor Red
+    } elseif ($actOk) {
         Write-Host "[정상 활성] IP=$TargetIp / GW=$actGw / DNS=$($actDns -join ', ')" -ForegroundColor Green
-    } elseif ((-not $IsWifi) -and $nicNow.Status -ne 'Up' -and $regOk) {
+    } elseif ((-not $IsWifi) -and $nicNow.Status -eq 'Disconnected' -and $regOk) {
         Write-Host '[랜선 미연결] 영구 설정은 완료됨 -> 랜선을 꽂으면 즉시 적용됩니다.' -ForegroundColor Yellow
     } else {
-        $curActIps = (@(Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress -join ', ')
+        $curActIps = ($activeAddresses.IPAddress -join ', ')
         Write-Host "[미반영 감지!] 활성IP=($curActIps) / GW=($actGw) / DNS=($($actDns -join ', '))" -ForegroundColor Red
     }
     Write-Host '  ======================================================================' -ForegroundColor Cyan
 
-    return ($regOk -and ($actOk -or ((-not $IsWifi) -and $nicNow.Status -ne 'Up')))
+    return (-not $ipConflict -and $regOk -and ($actOk -or ((-not $IsWifi) -and $nicNow.Status -eq 'Disconnected')))
 }

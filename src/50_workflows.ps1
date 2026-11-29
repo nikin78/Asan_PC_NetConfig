@@ -1,9 +1,32 @@
+function Select-AssetDbMatch {
+    param([string]$OldId, [string]$IpAddress)
+    $match = Find-AssetRecord -OldId $OldId -IpAddress $IpAddress
+    if ($match.Candidates.Count -eq 0) { return $match }
+
+    Write-Host ''
+    Write-Host "  [중복 IP] $IpAddress 에 해당하는 자산을 선택하세요." -ForegroundColor Yellow
+    Write-Host '   번호  구 관리번호 | 신규 관리번호 | 부서 | 위치' -ForegroundColor Cyan
+    for ($i = 0; $i -lt $match.Candidates.Count; $i++) {
+        $candidate = $match.Candidates[$i]
+        $newId = if ($candidate.NewID) { $candidate.NewID } else { '미배정' }
+        Write-Host "   [$($i + 1)] $($candidate.OldID) | $newId | $($candidate.Dept) | $($candidate.Location)"
+    }
+    while ($true) {
+        $choice = ([string](Read-Host "  후보 번호 (1-$($match.Candidates.Count) / Enter=DB 매칭 건너뛰기)")).Trim()
+        if (-not $choice) { return $match }
+        $number = 0
+        if ([int]::TryParse($choice, [ref]$number) -and $number -ge 1 -and $number -le $match.Candidates.Count) {
+            return [pscustomobject]@{ Found = $true; MatchBy = 'IP주소 후보 선택'; Record = $match.Candidates[$number - 1] }
+        }
+        Write-Host '  목록에 있는 번호를 입력하세요.' -ForegroundColor Yellow
+    }
+}
+
 # ============================================================================
 # [1] 백업 실행 (유선/무선, Wi-Fi SSID, DHCP 여부, 실제 서브넷 자동 감지 및 로컬 저장)
 # ============================================================================
 function Invoke-NetConfigBackup {
     $cur     = Get-CurrentSystemNetInfo
-    $dbMatch = Find-AssetRecord -OldId $cur.ComputerName -IpAddress $cur.IPAddress
 
     Clear-Host
     Write-Host '==========================================================================' -ForegroundColor Cyan
@@ -33,6 +56,7 @@ function Invoke-NetConfigBackup {
     Write-Host '   * 게이트웨이  : ' -NoNewline -ForegroundColor Gray; Write-Host "$($cur.Gateway) (실제 서브넷: $($cur.ActualSubnetMask))" -ForegroundColor White
     Write-Host '   * 기본/보조DNS: ' -NoNewline -ForegroundColor Gray; Write-Host "$FixedDnsPrimary / $FixedDnsSecond (아산 고정)" -ForegroundColor White
 
+    $dbMatch = Select-AssetDbMatch -OldId $cur.ComputerName -IpAddress $cur.IPAddress
     if ($dbMatch.Found) {
         $r = $dbMatch.Record
         Write-Host ''
@@ -95,7 +119,7 @@ function Invoke-NetConfigBackup {
     Write-Host "   * 저장 경로 : $namedFile" -ForegroundColor White
     Write-Host "   * 감지 유형 : $(if ($cur.ConnectionType -eq 'WIFI') {'무선(Wi-Fi) -> 복원 시 자동설정.exe + ASAN 연결 절차 자동 작동'} else {'유선(Ethernet)'})" -ForegroundColor Yellow
     Write-Host '==========================================================================' -ForegroundColor Green
-    [void](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')
+    [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
 }
 
 # ============================================================================
@@ -153,6 +177,46 @@ function Select-BackupJsonFile {
     return $candidates[0]
 }
 
+function Invoke-AsanActivationCheck {
+    param($Nic, [string]$IpAddress, [string]$Gateway, [string]$OldName, [string]$NewName, [switch]$ResetFirst)
+    $wired = (Get-AdapterConnectionType -Nic $Nic) -eq 'WIRED'
+    $passed = if ($ResetFirst) {
+        Restart-WiredAdapterAndTestActivation -Nic $Nic -Gateway $Gateway
+    } else {
+        Test-AsanActivationPing -Gateway $Gateway
+    }
+    while (-not $passed) {
+        Show-Asan3062Card -Nic $Nic -IpAddress $IpAddress -OldName $OldName -NewName $NewName
+        $retryKey = if ($wired) { 'B' } else { 'P' }
+        $retryLabel = if ($wired) { '유선 어댑터 리셋 및 Ping 재검증' } else { 'Ping 재검증' }
+        Write-Host "   통화 후 [$retryKey] $retryLabel" -ForegroundColor Cyan
+        $choice = ([string](Read-Host "  선택 ($retryKey=재검증 / Enter=계속 / Q=메인 메뉴)")).Trim()
+        if ($choice -ieq 'Q') { return $false }
+        if (-not $choice) { break }
+        if ($choice -ieq $retryKey) {
+            $passed = if ($wired) {
+                Restart-WiredAdapterAndTestActivation -Nic $Nic -Gateway $Gateway
+            } else {
+                Test-AsanActivationPing -Gateway $Gateway
+            }
+        }
+    }
+    return $true
+}
+
+function Invoke-DashboardWiredReset {
+    $nic = Get-TargetNetAdapter -PreferredType 'WIRED'
+    if (-not $nic) {
+        Write-Warning '리셋할 유선 어댑터가 없습니다.'
+    } else {
+        $info = Get-CurrentSystemNetInfo -CustomNic $nic -UseConfiguredGatewayOnly
+        $newName = if ($info.PendingName) { $info.PendingName } else { $info.ComputerName }
+        $check = Invoke-AsanActivationCheck -Nic $nic -IpAddress $info.IPAddress -Gateway $info.Gateway -OldName $info.ComputerName -NewName $newName -ResetFirst
+        if (-not $check) { return }
+    }
+    [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
+}
+
 function Invoke-NetConfigRestore {
     param([switch]$ManualOnly)
 
@@ -170,6 +234,7 @@ function Invoke-NetConfigRestore {
     $targetIp       = ''
     $oldGw          = ''
     $backupConnType = 'WIRED'
+    $lookupIpOnly   = $false
 
     if ($selectedSrc -eq 'MANUAL_MODE') {
         $cur = Get-CurrentSystemNetInfo
@@ -180,6 +245,7 @@ function Invoke-NetConfigRestore {
             if (Test-ValidIPv4 -Ip $lookupIn) {
                 $targetIp    = $lookupIn
                 $origOldName = $cur.ComputerName
+                $lookupIpOnly = $true
             } else {
                 $origOldName = ($lookupIn -replace '_+$', '')
                 $targetIp    = if ($cur.IPAddress -ne '0.0.0.0') { $cur.IPAddress } else { '' }
@@ -218,8 +284,9 @@ function Invoke-NetConfigRestore {
         Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
     }
 
-    # 1단계: 외부 DB 매칭 (관리번호 우선 -> IP 주소 폴백)
-    $dbRes = Find-AssetRecord -OldId $origOldName -IpAddress $targetIp
+    # 1단계: 관리번호 우선 조회. IP를 직접 입력한 경우 해당 IP로 조회.
+    $lookupOldId = if ($lookupIpOnly) { '' } else { $origOldName }
+    $dbRes = Select-AssetDbMatch -OldId $lookupOldId -IpAddress $targetIp
     $dbMatchedNewId = ''
     $dbRecord = $null
 
@@ -230,7 +297,7 @@ function Invoke-NetConfigRestore {
         }
         Write-Host ''
         Write-Host '  ========================================================================' -ForegroundColor Magenta
-        Write-Host "   [DB 자동 매칭 성공! ($($dbRes.MatchBy) 기준)]" -ForegroundColor Green
+        Write-Host "   [DB 매칭 결과 ($($dbRes.MatchBy))]" -ForegroundColor Green
         Write-Host "   * 구 관리번호 : $($dbRecord.OldID)  |  DB 구분: $($dbRecord.WorkType) ($($dbRecord.Shift))" -ForegroundColor White
         Write-Host "   * 부서 / 위치 : $($dbRecord.Dept) / $($dbRecord.Location)" -ForegroundColor Gray
         if ($dbRecord.NewID) {
@@ -248,13 +315,17 @@ function Invoke-NetConfigRestore {
         Write-Host '  ========================================================================' -ForegroundColor Magenta
     }
 
-    # 2단계: 비표준 PC명일 때 IP 일치 DB의 정식 OldID 자동 승계 후 기종 판별
+    # 2단계: 조회한 자산의 관리번호 승계 및 기종 판별
     $assetCheck = Test-AsanAssetName -Name $origOldName
-    if ($dbRes.Found -and (-not $assetCheck.IsValidFormat) -and $dbRecord.OldID) {
-        Write-Host "  [자동 승계] 비표준 PC명 [$origOldName] 대신 IP 일치 DB의 정식 관리번호 [$($dbRecord.OldID)] 을(를) 기준으로 사용합니다." -ForegroundColor Cyan
+    if ($dbRes.Found -and $dbRecord.OldID -and ($lookupIpOnly -or -not $assetCheck.IsValidFormat -or $dbRes.MatchBy -eq 'IP주소 후보 선택')) {
+        Write-Host "  [관리번호 승계] 조회된 자산의 구 관리번호 [$($dbRecord.OldID)] 을(를) 사용합니다." -ForegroundColor Cyan
         $origOldName = $dbRecord.OldID
         $targetName  = $origOldName
         $assetCheck  = Test-AsanAssetName -Name $origOldName
+    }
+    if ($assetCheck.IsValidFormat) {
+        $origOldName = $assetCheck.Normalized
+        $targetName = $origOldName
     }
 
     if ($dbMatchedNewId) {
@@ -278,7 +349,7 @@ function Invoke-NetConfigRestore {
     } elseif ($assetCheck.Category -eq 'RECYCLE') {
         Write-Host ''
         Write-Host "  [기종 판별] [$origOldName] 기종: [$($assetCheck.ModelCode)] -> " -NoNewline -ForegroundColor White
-        Write-Host ' [업그레이드 / 재활용 대상 (S8/S9/D1/H1/H2/H7)] ' -ForegroundColor Black -BackgroundColor Green
+        Write-Host ' [업그레이드 / 재활용 대상] ' -ForegroundColor Black -BackgroundColor Green
         Write-Host ''
         Write-Host '  현재 진행 중인 작업 유형을 선택하세요:' -ForegroundColor Yellow
         Write-Host "   [1] 업그레이드 (기존 관리번호 [$origOldName] 그대로 유지)" -ForegroundColor Green
@@ -314,7 +385,7 @@ function Invoke-NetConfigRestore {
 
     while ($true) {
         if ($selectedNic) {
-            $selectedNic = Get-NetAdapter -InterfaceIndex $selectedNic.ifIndex -ErrorAction SilentlyContinue
+            $selectedNic = Get-AsanNetAdapter -InterfaceIndex $selectedNic.ifIndex
         }
         $selConnType = if ($selectedNic) { Get-AdapterConnectionType -Nic $selectedNic } else { $backupConnType }
         $isWifiMode  = ($selConnType -eq 'WIFI')
@@ -447,10 +518,10 @@ function Invoke-NetConfigRestore {
             Start-Sleep -Seconds 2
             return
         }
-        $selectedNic = Get-NetAdapter -InterfaceIndex $selectedNic.ifIndex -ErrorAction SilentlyContinue
+        $selectedNic = Get-AsanNetAdapter -InterfaceIndex $selectedNic.ifIndex
     } else {
         while ($selectedNic) {
-            $selectedNic = Get-NetAdapter -InterfaceIndex $selectedNic.ifIndex -ErrorAction SilentlyContinue
+            $selectedNic = Get-AsanNetAdapter -InterfaceIndex $selectedNic.ifIndex
             if ($selectedNic.Status -eq 'Up') { break }
 
             Write-Host ''
@@ -465,6 +536,12 @@ function Invoke-NetConfigRestore {
             if ($cabAct -ieq 'F') { break }
             if ($cabAct -ieq 'Q') { return }
         }
+    }
+
+    if (-not $selectedNic) {
+        Write-Warning '설정할 네트워크 어댑터가 없습니다.'
+        [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
+        return
     }
 
     # 5단계: 실제 시스템 적용 (IPv4 -> 작업 그룹 -> 컴퓨터 이름 순서)
@@ -488,12 +565,15 @@ function Invoke-NetConfigRestore {
             continue
         } elseif ($fixChoice -ieq 'N') {
             Start-Process 'ncpa.cpl'
-            [void](Read-Host '  ncpa.cpl 에서 확인/저장 완료 후 Enter를 누르세요')
+            [void](([string](Read-Host '  ncpa.cpl 에서 확인/저장 완료 후 Enter를 누르세요')).Trim())
             break
         } else {
             break
         }
     }
+
+    $reportOldId = if ($dbRecord) { $dbRecord.OldID } else { $origOldName }
+    if (-not (Invoke-AsanActivationCheck -Nic $selectedNic -IpAddress $targetIp -Gateway $targetGw -OldName $reportOldId -NewName $targetName)) { return }
 
     Write-Host ''
     Write-Host "  [2/3] 작업 그룹(Workgroup)을 [$targetWg] (으)로 설정 중..." -ForegroundColor Yellow
@@ -536,7 +616,7 @@ function Invoke-NetConfigRestore {
                 $sysAns = ([string](Read-Host '           시스템 속성(sysdm.cpl)을 열어 수동으로 변경하시겠습니까? (Y=열기 / Enter=건너뛰기)')).Trim()
                 if ($sysAns -ieq 'Y') {
                     Start-Process 'sysdm.cpl'
-                    [void](Read-Host '           sysdm.cpl 에서 컴퓨터 이름 변경 후 Enter를 누르세요')
+                    [void](([string](Read-Host '           sysdm.cpl 에서 컴퓨터 이름 변경 후 Enter를 누르세요')).Trim())
                     $needReboot = $true
                 }
             }
@@ -548,7 +628,7 @@ function Invoke-NetConfigRestore {
         $sysAns = ([string](Read-Host '           시스템 속성(sysdm.cpl)을 열어 수동으로 변경하시겠습니까? (Y=열기 / Enter=건너뛰기)')).Trim()
         if ($sysAns -ieq 'Y') {
             Start-Process 'sysdm.cpl'
-            [void](Read-Host '           sysdm.cpl 에서 컴퓨터 이름 변경 후 Enter를 누르세요')
+            [void](([string](Read-Host '           sysdm.cpl 에서 컴퓨터 이름 변경 후 Enter를 누르세요')).Trim())
             $needReboot = $true
         }
     }
@@ -573,7 +653,7 @@ function Invoke-NetConfigRestore {
             exit 0
         }
     } else {
-        [void](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')
+        [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
     }
 }
 
@@ -589,7 +669,7 @@ function Show-DbQuickLookup {
 
     if ($script:AssetByOldId.Count -eq 0) {
         Write-Host "`n  [!] 로드된 DB가 없습니다. Asan_AssetDB.csv 를 스크립트와 같은 폴더나 바탕화면에 두세요.`n" -ForegroundColor Red
-        [void](Read-Host '  Enter를 누르면 돌아갑니다')
+        [void](([string](Read-Host '  Enter를 누르면 돌아갑니다')).Trim())
         return
     }
 
@@ -624,7 +704,7 @@ function Show-DbQuickLookup {
 }
 
 # ============================================================================
-# 메인 대시보드 루프 (향후 Step 2 [B] 어댑터 리셋, Step 4 [U] DB 갱신 확장 지점)
+# 메인 대시보드 루프
 # ============================================================================
 try {
     Write-Host '  관리번호 DB 및 시스템 정보 로드 중...' -ForegroundColor Gray
@@ -678,16 +758,18 @@ try {
         Write-Host '  [2] ' -NoNewline -ForegroundColor Green;   Write-Host '새 PC 설정 복원 및 수정 ' -NoNewline -ForegroundColor White; Write-Host '(DB 매칭 + 무선 ASAN 선연결 + IPv4)' -ForegroundColor Gray
         Write-Host '  [3] ' -NoNewline -ForegroundColor Yellow;  Write-Host '백업 파일 없이 즉시 수동 세팅 ' -NoNewline -ForegroundColor White; Write-Host '(구 관리번호/IP로 DB 조회 가능)' -ForegroundColor Gray
         Write-Host '  [4] ' -NoNewline -ForegroundColor Magenta; Write-Host '관리번호 교체 DB 빠른 검색 ' -NoNewline -ForegroundColor White; Write-Host '(구번호 / 신번호 / IP 검색)' -ForegroundColor Gray
+        Write-Host '  [B] 유선 어댑터 리셋 및 개통 Ping 점검' -ForegroundColor Cyan
         Write-Host '  [N] ' -NoNewline -ForegroundColor Blue;    Write-Host '네트워크 연결(ncpa.cpl) 바로 열기' -ForegroundColor White
         Write-Host '  [Q] ' -NoNewline -ForegroundColor Red;     Write-Host '종료 (임시 스테이징 폴더 및 DB 흔적 자동 삭제)' -ForegroundColor Gray
         Write-Host '==========================================================================' -ForegroundColor Cyan
 
-        $sel = ([string](Read-Host '  원하는 작업 번호를 선택하세요 (1-4, N 또는 Q)')).Trim()
+        $sel = ([string](Read-Host '  원하는 작업 번호를 선택하세요 (1-4, B, N, Q)')).Trim()
         switch -Regex ($sel) {
             '^1$'    { Invoke-NetConfigBackup }
             '^2$'    { Invoke-NetConfigRestore }
             '^3$'    { Invoke-NetConfigRestore -ManualOnly }
             '^4$'    { Show-DbQuickLookup }
+            '^B$'    { Invoke-DashboardWiredReset }
             '^[nN]$' { Start-Process 'ncpa.cpl' }
             '^[qQ]$' { exit 0 }
         }
@@ -701,7 +783,7 @@ catch {
         Write-Host "  위치: Line $($_.InvocationInfo.ScriptLineNumber) -> $($_.InvocationInfo.Line.Trim())" -ForegroundColor Yellow
     }
     Write-Host '==========================================================================' -ForegroundColor Red
-    [void](Read-Host '  Enter를 누르면 종료됩니다')
+    [void](([string](Read-Host '  Enter를 누르면 종료됩니다')).Trim())
     exit 1
 }
 finally {
