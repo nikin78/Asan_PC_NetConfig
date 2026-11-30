@@ -697,9 +697,22 @@ function Write-AssetDbBatch {
             $outFile.Flush($true)
         } finally { $outFile.Dispose() }
 
-        if ($BackupPath) { [IO.File]::Replace($tempPath, $TargetPath, $BackupPath) }
-        elseif ([IO.File]::Exists($TargetPath)) { [IO.File]::Replace($tempPath, $TargetPath, [NullString]::Value) }
-        else { [IO.File]::Move($tempPath, $TargetPath) }
+        if (-not $BackupPath -and -not [IO.File]::Exists($TargetPath)) {
+            [IO.File]::Move($tempPath, $TargetPath)
+            return
+        }
+        for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+                if ($BackupPath) { [IO.File]::Replace($tempPath, $TargetPath, $BackupPath) }
+                else { [IO.File]::Replace($tempPath, $TargetPath, [NullString]::Value) }
+                break
+            } catch [IO.IOException] {
+                # Sharing/lock violations and ERROR_UNABLE_TO_REMOVE_REPLACED preserve both paths.
+                $errorCode = $_.Exception.GetBaseException().HResult -band 0xFFFF
+                if ($attempt -eq 4 -or $errorCode -notin 32, 33, 1175) { throw }
+                Start-Sleep -Milliseconds (150 * $attempt)
+            }
+        }
     } finally {
         if ($created -and [IO.File]::Exists($tempPath)) { [IO.File]::Delete($tempPath) }
     }

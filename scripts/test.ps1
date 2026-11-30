@@ -260,7 +260,19 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         Assert-Equal $result.Path $bat 'Fixed original is updated in place'
         Assert-Equal ([IO.File]::ReadAllText($backup)) $template 'Atomic replacement backs up original batch'
         Write-AssetDbBatch -SourcePath $bat -TargetPath $desktopBat -Records $records
-        Write-AssetDbBatch -SourcePath $bat -TargetPath $desktopBat -Records $records
+        & {
+            $readLock = [IO.File]::Open($desktopBat, 'Open', 'Read', 'ReadWrite')
+            $waits = [Collections.Generic.List[int]]::new()
+            function Start-Sleep {
+                param([int]$Milliseconds)
+                $waits.Add($Milliseconds)
+                $readLock.Dispose()
+            }
+            try {
+                Write-AssetDbBatch -SourcePath $bat -TargetPath $desktopBat -Records $records
+                Assert-Equal $waits[0] 150 'Atomic DB replacement retries a temporary file lock'
+            } finally { $readLock.Dispose() }
+        }
         Set-AsanAssetDbRecords @{}
         Assert-Equal (Import-EmbeddedAssetDB -BatPath $desktopBat) $true 'Updated batch DB reloads from RAM'
         Assert-Equal $script:AssetByOldId['C240123H3'].Location '야간 위치, 2층' 'Updated batch preserves quoted CSV fields'
