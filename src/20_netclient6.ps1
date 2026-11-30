@@ -1,4 +1,4 @@
-function Initialize-Nc6Win32Probe {
+﻿function Initialize-Nc6Win32Probe {
     if ('Nc6Win32Probe' -as [type]) { return }
 
     $compiler = New-Object System.CodeDom.Compiler.CompilerParameters
@@ -151,7 +151,7 @@ function Get-NetClient6Info {
         Write-Verbose "NetClient6 조회 실패: $($_.Exception.Message)"
     } finally {
         if ($started) {
-            try { [void]$started.CloseMainWindow() } catch {}
+            try { [void]$started.CloseMainWindow() } catch { Write-Verbose $_.Exception.Message }
         }
         foreach ($process in $processes) { $process.Dispose() }
     }

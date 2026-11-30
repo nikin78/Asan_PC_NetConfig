@@ -1,8 +1,11 @@
-﻿# Network and file operations run in an STA runspace. Controls stay on the UI thread.
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These callbacks render UI or dispatch work from an interactive workflow with its own confirmation.', Scope='Function', Target='^(New-Asan(GuiWorker|UiDialog)|Set-AsanUi.*|Start-Asan(Ui.*|WinFormsHost)|Update-AsanUi.*|Stop-AsanUiRestoreStep)$')]
+param()
+
+# Network and file operations run in an STA runspace. Controls stay on the UI thread.
 function Get-AsanGuiSnapshot {
     param([switch]$LoadDb)
-    if ($LoadDb) { Load-AsanAssetDB }
-    $devices = @(Get-AllValidAdapters -TypeFilter ALL)
+    if ($LoadDb) { Import-AsanAssetDB }
+    $devices = @(Get-ValidAsanAdapter -TypeFilter ALL)
     $info = Get-CurrentSystemNetInfo -UseConfiguredGatewayOnly
     $wifi = @($devices | Where-Object { (Get-AdapterConnectionType $_) -eq 'WIFI' })[0]
     $wired = @($devices | Where-Object { (Get-AdapterConnectionType $_) -eq 'WIRED' })[0]
@@ -15,7 +18,7 @@ function Get-AsanGuiSnapshot {
     [pscustomobject]@{
         Info = $info; Devices = $devices; Wired = $wired; Wifi = $wifi; WifiStatus = $wifiStatus
         NetClient = Get-NetClient6Info
-        Backups = @(Get-AsanBackupJsonFiles | Sort-Object LastWriteTime -Descending)
+        Backups = @(Get-AsanBackupJsonFile | Sort-Object LastWriteTime -Descending)
         Locations = @($locations | Where-Object { (Test-FixedAssetDbPath $_.Path) -and [IO.Directory]::Exists($_.Path) })
         Db = if ($LoadDb) { Get-AsanGuiDbState }
     }
@@ -31,10 +34,12 @@ function Get-AsanGuiDbState {
 }
 
 function Update-AsanGuiDbFile {
+    [CmdletBinding(SupportsShouldProcess)]
     param([string[]]$Paths)
-    $records = Import-AssetDbUpdateFiles -Paths $Paths
+    $records = Import-AssetDbUpdate -Paths $Paths
+    if (-not $PSCmdlet.ShouldProcess('Asan NetConfig batch', 'Update embedded asset database')) { return }
     $saved = Save-AssetDbUpdate -Records $records
-    Set-AsanAssetDbRecords -Records $records
+    Set-AsanAssetDbIndex -Records $records
     $script:DbSourceKind = 'UPDATED_DB'
     $script:DbStatusText = "내장 DB 갱신됨 · $($records.Count)대"
     [pscustomobject]@{ Saved = $saved; Db = Get-AsanGuiDbState }
@@ -51,19 +56,6 @@ function Read-AsanGuiBackupFile {
         throw '컴퓨터 이름과 IPv4가 들어 있는 Asan NetConfig 백업이 필요합니다.'
     }
     [pscustomobject]@{ Data = $backup; File = $file }
-}
-
-function Remove-AsanGuiBackupFile {
-    param($File)
-    $path = $File.FullName
-    if ($File.Name -notlike 'AsanNetBackup_*.json' -or -not (Test-FixedAssetDbPath $path)) {
-        throw '고정 로컬 디스크에 있는 AsanNetBackup JSON만 정리할 수 있습니다.'
-    }
-    $current = Get-Item -LiteralPath $path -ErrorAction Stop
-    if ($current.LastWriteTimeUtc -ne $File.LastWriteTimeUtc -or $current.Length -ne $File.Length) {
-        throw '백업을 불러온 뒤 파일이 변경되었습니다. 파일을 다시 확인하세요.'
-    }
-    Remove-Item -LiteralPath $path -ErrorAction Stop
 }
 
 function Get-AsanGuiJobAdapter {
@@ -119,7 +111,7 @@ function Invoke-AsanGuiIPv4 {
         return [pscustomobject]@{ Gate = $gate }
     }
     $nic = Get-AsanGuiJobAdapter $Job
-    $result = Apply-And-Verify-IPv4 -Nic $nic -TargetIp $Job.IP -TargetGw $Job.Gateway -IsWifi ($Job.Type -eq 'WIFI') -Detailed
+    $result = Set-AsanStaticIPv4 -Nic $nic -TargetIp $Job.IP -TargetGw $Job.Gateway -IsWifi ($Job.Type -eq 'WIFI') -Detailed
     $report = Get-Asan3062Report -Nic $nic -IpAddress $Job.IP -OldName $Job.OldName -NewName $Job.Name
     if ($result.Status -eq 'Active' -and $Job.Type -eq 'WIFI') {
         $wifi = Get-WifiConnectionInfo -Nic (Get-AsanGuiJobAdapter $Job)
@@ -213,7 +205,7 @@ function Start-AsanUiTask {
     catch { $job.Dispose(); throw }
     $ui.Active = @{ PowerShell = $job; Pending = $pending; Complete = $Complete }
     Set-AsanUiStatus $Title -Tone Working -Log
-    Sync-AsanUiActions
+    Sync-AsanUiAction
     $ui.TaskTimer.Start()
 }
 
@@ -237,7 +229,7 @@ function Receive-AsanUiTask {
     }
     if ($failure) { Show-AsanUiError $failure }
     else { try { & $job.Complete $result[0] } catch { Show-AsanUiError $_ } }
-    if (-not $ui.Form.IsDisposed) { Sync-AsanUiActions }
+    if (-not $ui.Form.IsDisposed) { Sync-AsanUiAction }
 }
 
 function Add-AsanUiLog {
@@ -264,7 +256,7 @@ function Show-AsanUiError {
     $ui = $script:AsanGui
     if ($ui.RestoreJob) { $ui.RestoreJob = $null; $ui.RestoreProgress = '작업이 중단되었습니다. 상태 확인 후 다시 시도하세요.' }
     Set-AsanUiStatus $Failure.Exception.Message -Tone Error -Log
-    Sync-AsanUiActions
+    Sync-AsanUiAction
     [void][Windows.Forms.MessageBox]::Show($ui.Form,$Failure.Exception.Message,'작업을 완료하지 못했습니다','OK','Error')
 }
 
@@ -289,7 +281,7 @@ function Update-AsanUiLogLayout {
     $ui.LogToggle.Text = if ($ui.LogExpanded) { '상세 로그 접기' } else { '상세 로그 보기' }
 }
 
-function Sync-AsanUiActions {
+function Sync-AsanUiAction {
     $ui = $script:AsanGui
     if (-not ($ui.Apply -and $ui.Register)) { return }
     $busy = if ($ui.Active) { '현재 작업이 진행 중입니다. 완료 후 다시 시도하세요.' }
@@ -424,7 +416,7 @@ function Set-AsanUiDbState {
     Update-AsanUiSearch
 }
 
-function Set-AsanUiComboItems {
+function Set-AsanUiComboItem {
     param($Combo, [object[]]$Items, [int]$Selected = -1)
     $Combo.BeginUpdate()
     try {
@@ -450,10 +442,10 @@ function Set-AsanUiBackupList {
     for ($i = 1; $i -lt $choices.Count; $i++) {
         if ($choices[$i].Path -eq $selectedPath) { $pick = $i; break }
     }
-    Set-AsanUiComboItems $ui.BackupFiles $choices $pick
+    Set-AsanUiComboItem $ui.BackupFiles $choices $pick
 }
 
-function Set-AsanUiAdapterChoices {
+function Set-AsanUiAdapterChoice {
     param($Devices, [switch]$PreferBackup)
     $ui = $script:AsanGui
     $combo = $ui.Fields.Adapter
@@ -474,7 +466,7 @@ function Set-AsanUiAdapterChoices {
             }
         }
     }
-    Set-AsanUiComboItems $combo $options $pick
+    Set-AsanUiComboItem $combo $options $pick
 }
 
 function Start-AsanUiRefresh {
@@ -496,11 +488,11 @@ function Start-AsanUiRefresh {
         for ($i = 0; $i -lt $result.Locations.Count; $i++) {
             if ($result.Locations[$i].Path -eq $destination) { $select = $i; break }
         }
-        Set-AsanUiComboItems $ui.SaveLocation $result.Locations $select
+        Set-AsanUiComboItem $ui.SaveLocation $result.Locations $select
         Set-AsanUiBackupPreview
-        Set-AsanUiAdapterChoices $ui.Devices
+        Set-AsanUiAdapterChoice $ui.Devices
         if ($initial) {
-            Initialize-AsanUiRestoreFields
+            Initialize-AsanUiRestoreField
             for ($i = 1; $i -lt $ui.BackupFiles.Items.Count; $i++) {
                 if (-not $ui.BackupFiles.Items[$i].Name.StartsWith("AsanNetBackup_$($ui.Info.ComputerName)(", 'OrdinalIgnoreCase')) {
                     $ui.BackupFiles.SelectedIndex = $i
@@ -514,7 +506,7 @@ function Start-AsanUiRefresh {
     }
 }
 
-function Get-AsanUiCandidateItems {
+function Get-AsanUiCandidateItem {
     param($Records, [switch]$Skip)
     foreach ($record in $Records) {
         [pscustomobject]@{ Label = "$($record.OldID)  ·  $($record.NewID)  ·  $($record.Dept) / $($record.Location)"; Record = $record }
@@ -558,7 +550,7 @@ function Set-AsanUiBackupPreview {
     $old = Get-PreferredOldAssetName $pc.ComputerName $nc.NetClientAssetId
     $ui.BackupDbMatch = Find-AssetRecord $old $pc.IPAddress
     $ui.BackupCandidate.DisplayMember = 'Label'
-    Set-AsanUiComboItems $ui.BackupCandidate @(Get-AsanUiCandidateItems $ui.BackupDbMatch.Candidates)
+    Set-AsanUiComboItem $ui.BackupCandidate @(Get-AsanUiCandidateItem $ui.BackupDbMatch.Candidates)
     Set-AsanUiBackupMatch
 }
 
@@ -587,7 +579,7 @@ function Save-AsanUiBackup {
 }
 
 function Get-AsanGuiBackupList {
-    [pscustomobject]@{ Files = @(Get-AsanBackupJsonFiles | Sort-Object LastWriteTime -Descending) }
+    [pscustomobject]@{ Files = @(Get-AsanBackupJsonFile | Sort-Object LastWriteTime -Descending) }
 }
 
 function Open-AsanUiRestoreSource {
@@ -596,11 +588,11 @@ function Open-AsanUiRestoreSource {
     if ($path) { Start-AsanUiBackupRead $path }
     else {
         $ui.BackupSource = $null
-        Initialize-AsanUiRestoreFields
+        Initialize-AsanUiRestoreField
     }
 }
 
-function Select-AsanUiFiles {
+function Select-AsanUiFile {
     param([string]$Title, [string]$Filter, [switch]$Multi)
     $dialog = [Windows.Forms.OpenFileDialog]::new()
     try {
@@ -614,7 +606,7 @@ function Select-AsanUiFiles {
 }
 
 function Open-AsanUiBackupDialog {
-    $path = Select-AsanUiFiles '로컬 백업 JSON 선택' '백업 JSON (*.json)|*.json'
+    $path = Select-AsanUiFile '로컬 백업 JSON 선택' '백업 JSON (*.json)|*.json'
     if ($path) { Start-AsanUiBackupRead $path }
 }
 
@@ -623,7 +615,7 @@ function Start-AsanUiBackupRead {
     $ui = $script:AsanGui
     $ui.BackupSource = $null
     $ui.BackupFiles.SelectedIndex = 0
-    Initialize-AsanUiRestoreFields
+    Initialize-AsanUiRestoreField
     Start-AsanUiTask '선택한 백업 JSON을 읽는 중입니다.' 'Read-AsanGuiBackupFile' @{ Path = $Path } {
         param($result)
         $ui = $script:AsanGui
@@ -634,12 +626,12 @@ function Start-AsanUiBackupRead {
             [void]$ui.BackupFiles.Items.Add($match)
         }
         $ui.BackupFiles.SelectedItem = $match
-        Initialize-AsanUiRestoreFields
+        Initialize-AsanUiRestoreField
         Set-AsanUiStatus "백업 불러오기 완료 · $($result.File.Name)" -Log
     }
 }
 
-function Initialize-AsanUiRestoreFields {
+function Initialize-AsanUiRestoreField {
     $ui = $script:AsanGui
     $data = if ($ui.BackupSource) { $ui.BackupSource.Data } else { $ui.Info }
     $ui.RestoreProgress = ''
@@ -651,7 +643,7 @@ function Initialize-AsanUiRestoreFields {
     $ui.GatewayHint = [string]$data.Gateway
     $ui.Fields.Ip.Text = if ($data.IPAddress -ne '0.0.0.0') { [string]$data.IPAddress }
     Set-AsanUiGatewaySuggestion
-    Set-AsanUiAdapterChoices $ui.Devices -PreferBackup
+    Set-AsanUiAdapterChoice $ui.Devices -PreferBackup
     Find-AsanUiRestoreMatch -Source
 }
 
@@ -665,7 +657,7 @@ function Set-AsanUiGatewaySuggestion {
             } else { '' }
         } finally { $ui.SuggestingGateway = $false }
     }
-    Sync-AsanUiActions
+    Sync-AsanUiAction
 }
 
 function Find-AsanUiRestoreMatch {
@@ -691,7 +683,7 @@ function Find-AsanUiRestoreMatch {
     $ui.RestoreMatchedIp = if ($ui.RestoreDbMatch.MatchBy -eq 'IP주소') { $ip.Trim() }
     $ui.DuplicatePending = $ui.RestoreDbMatch.Candidates.Count -gt 0
     $ui.RestoreCandidate.DisplayMember = 'Label'
-    Set-AsanUiComboItems $ui.RestoreCandidate @(Get-AsanUiCandidateItems $ui.RestoreDbMatch.Candidates -Skip)
+    Set-AsanUiComboItem $ui.RestoreCandidate @(Get-AsanUiCandidateItem $ui.RestoreDbMatch.Candidates -Skip)
     Set-AsanUiRestoreMatch
 }
 
@@ -725,7 +717,7 @@ function Set-AsanUiRestoreMatch {
     if ($ui.RestoreModel.Category -eq 'RECYCLE') { $modes += '업그레이드 · 기존 관리번호 유지' }
     elseif ($ui.RestoreModel.Category -eq 'OTHER') { $modes += '기존 관리번호 유지' }
     $modes += '본체 교체 · 신규 관리번호 직접 입력'
-    Set-AsanUiComboItems $ui.Fields.WorkType $modes 0
+    Set-AsanUiComboItem $ui.Fields.WorkType $modes 0
     Set-AsanUiTargetName
 }
 
@@ -736,7 +728,7 @@ function Set-AsanUiTargetName {
         '*관리번호 유지' { $ui.RestoreModel.Normalized }
         default { '' }
     }
-    Sync-AsanUiActions
+    Sync-AsanUiAction
 }
 
 function Update-AsanUiSearch {
@@ -758,7 +750,7 @@ function Update-AsanUiSearch {
 }
 
 function Open-AsanUiDbDialog {
-    $paths = @(Select-AsanUiFiles '자산 DB 작업표 선택' '자산 작업표 (*.csv;*.xlsx)|*.csv;*.xlsx|CSV (*.csv)|*.csv|Excel (*.xlsx)|*.xlsx' -Multi)
+    $paths = @(Select-AsanUiFile '자산 DB 작업표 선택' '자산 작업표 (*.csv;*.xlsx)|*.csv;*.xlsx|CSV (*.csv)|*.csv|Excel (*.xlsx)|*.xlsx' -Multi)
     if (-not $paths.Count) { return }
     if ($paths.Count -gt 1 -and @($paths | Where-Object { [IO.Path]::GetExtension($_) -eq '.xlsx' }).Count) {
         Set-AsanUiStatus 'XLSX는 한 개만 선택하세요. CSV는 주간·야간 파일을 함께 선택할 수 있습니다.' -Tone Error
@@ -801,7 +793,7 @@ function Add-AsanUiCopyFeedback {
     $timer.Interval = 1500
     $timer.Tag = @{ Button = $Button; Caption = $Button.Text }
     $timer.Add_Tick({
-        param($src, $ev)
+        param($src)
         $src.Stop()
         $src.Tag.Button.Text = $src.Tag.Caption
     })
@@ -864,7 +856,7 @@ function Show-AsanUiDecision {
             $card.Controls.Add($tools,0,3)
         } else { $card.RowStyles[3].Height = 0 }
         $dialog.Controls.Add($card)
-        $dialog.Add_Shown({ param($src, $ev) if ($src.CancelButton) { $src.CancelButton.Select() } })
+        $dialog.Add_Shown({ param($src) if ($src.CancelButton) { $src.CancelButton.Select() } })
         $dialog.ResumeLayout($true)
         return $dialog.ShowDialog($ui.Form)
     } finally {
@@ -905,7 +897,7 @@ function Show-AsanUiRegistration {
             $copy.Tag.Normalize = $i -eq 0
             $field.Tag = $copy
             $field.Add_TextChanged({
-                param($src, $ev)
+                param($src)
                 Set-AsanUiButtonState $src.Tag $(if (-not $src.Text.Trim().TrimEnd('_')) { '복사할 등록 값이 없습니다.' })
             })
             Set-AsanUiButtonState $copy $(if (-not $field.Text.Trim().TrimEnd('_')) { '복사할 등록 값이 없습니다.' })
@@ -917,7 +909,7 @@ function Show-AsanUiRegistration {
         $dialog.CancelButton = $close
         $card.Controls.Add($close,2,4)
         $dialog.Controls.Add($card)
-        Register-AsanUiDisabledTips $dialog
+        Register-AsanUiDisabledTip $dialog
         $dialog.ResumeLayout($true)
         [void]$dialog.ShowDialog($ui.Form)
     } finally {
@@ -965,7 +957,7 @@ function Stop-AsanUiRestoreStep {
     $ui.RestoreJob = $null
     $ui.RestoreProgress = $Text
     Set-AsanUiStatus $Text -Log
-    Sync-AsanUiActions
+    Sync-AsanUiAction
 }
 
 function Start-AsanUiLinkGate {
@@ -1001,7 +993,7 @@ function Resolve-AsanUiLinkGate {
             $choice = Show-AsanUiDecision 'ASAN 무선 연결' $message $options
             if ($choice -in 'Yes','No') {
                 if ($choice -eq 'No' -or -not $ui.WifiInstaller) {
-                    $selected = Select-AsanUiFiles '자동설정.exe 선택' '자동설정.exe|자동설정.exe'
+                    $selected = Select-AsanUiFile '자동설정.exe 선택' '자동설정.exe|자동설정.exe'
                     if ($selected) { $ui.WifiInstaller = $selected }
                     else { Start-AsanUiLinkGate; return }
                 }
@@ -1109,7 +1101,7 @@ function Start-AsanUiIdentity {
         Show-AsanUiRegistration
         if (-not $result.ManualRequired -and $job.File -and $job.File.Name -like 'AsanNetBackup_*.json' -and
             (Confirm-AsanUi '임시 백업 정리' "복원에 사용한 이 PC의 백업 파일을 삭제할까요?$([Environment]::NewLine)$($job.File.FullName)")) {
-            Start-AsanUiTask '복원에 사용한 로컬 백업 파일을 정리하는 중입니다.' 'Remove-AsanGuiBackupFile' @{ File = $job.File } {
+            Start-AsanUiTask '복원에 사용한 로컬 백업 파일을 정리하는 중입니다.' 'Remove-AsanBackupJsonFile' @{ File = $job.File } {
                 $script:AsanGui.BackupSource = $null
                 Set-AsanUiStatus '임시 백업을 삭제했습니다.' -Log
                 Start-AsanUiTask '로컬 백업 목록을 갱신하는 중입니다.' 'Get-AsanGuiBackupList' @{} {
@@ -1134,20 +1126,19 @@ function Complete-AsanUiRestore {
     }
 }
 
-function Start-AsanWinForms {
+function Start-AsanWinFormsHost {
     param($Definitions)
-    Initialize-AsanWinForms
+    Initialize-AsanWinFormsHost
     $form = New-AsanGuiForm
     try {
         $script:AsanGui.Worker = New-AsanGuiWorker $Definitions
         $form.Add_Shown({
-            param($src, $ev)
             $script:AsanGuiWasVisible = $true
             try { Start-AsanUiRefresh } catch { Show-AsanUiError $_ }
         })
         [void]$form.ShowDialog()
         return [bool]$script:AsanGui.RebootRequested
     } finally {
-        Close-AsanGuiResources
+        Close-AsanGui
     }
 }

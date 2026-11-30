@@ -6,6 +6,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -EmbedDb
 # ============================================================================
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
 param(
     [string]$ProjectRoot = '',
     [string]$OutputPath  = '',
@@ -42,7 +43,7 @@ $moduleOrder = @(
     '70_entry.ps1'
 )
 
-function Normalize-CrLf {
+function ConvertTo-CrLf {
     param([string]$Text)
     if ($null -eq $Text) { return '' }
     $t = $Text.TrimStart([char]0xFEFF)
@@ -51,7 +52,7 @@ function Normalize-CrLf {
     return ($t -replace "`n", "`r`n")
 }
 
-function Strip-PsStringsAndComments {
+function Get-PsCodeText {
     param([string]$Code)
     $sb = New-Object System.Text.StringBuilder
     $i = 0
@@ -88,7 +89,7 @@ function Strip-PsStringsAndComments {
 # ============================================================================
 # 1. Validate Section 1 (Pure ASCII Batch Launcher)
 # ============================================================================
-$launcherRaw = Normalize-CrLf -Text ([IO.File]::ReadAllText($launcherPath, [Text.Encoding]::UTF8))
+$launcherRaw = ConvertTo-CrLf -Text ([IO.File]::ReadAllText($launcherPath, [Text.Encoding]::UTF8))
 
 for ($idx = 0; $idx -lt $launcherRaw.Length; $idx++) {
     if ([int]$launcherRaw[$idx] -gt 127) {
@@ -125,7 +126,11 @@ foreach ($mod in $moduleOrder) {
     if (-not (Test-Path -LiteralPath $modPath)) {
         throw "Required module file not found: $modPath"
     }
-    $modText = Normalize-CrLf -Text ([IO.File]::ReadAllText($modPath, [Text.Encoding]::UTF8))
+    $modText = ConvertTo-CrLf -Text ([IO.File]::ReadAllText($modPath, [Text.Encoding]::UTF8))
+    # Script-level analyzer attributes are only needed when analyzing individual modules.
+    if ($modText.StartsWith('[Diagnostics.CodeAnalysis.SuppressMessageAttribute(')) {
+        $modText = $modText -replace '\A(?:\[Diagnostics\.CodeAnalysis\.SuppressMessageAttribute\([^\r\n]+\)\]\r\n)+param\(\)\r\n', ''
+    }
     if ($mod -eq '00_config.ps1') { $configText = $modText }
     [void]$psBuilder.AppendLine($modText.TrimEnd())
     [void]$psBuilder.AppendLine('')
@@ -139,9 +144,9 @@ if (Test-Path -LiteralPath $versionPath) {
         throw 'VERSION must contain an ASCII MAJOR.MINOR.PATCH version.'
     }
     $expectedVersion = [regex]::Escape('v' + $version.Trim())
-    $configVersions = [regex]::Matches($configText, '(?m)^\s*\$AppVersion\s*=.*$')
+    $configVersions = [regex]::Matches($configText, '(?m)^\s*\$script:AppVersion\s*=.*$')
     $startupLogs = [regex]::Matches($launcherRaw, '(?m)^echo \[Asan_PC_NetConfig [^\r\n]*Startup\]')
-    if ($configVersions.Count -ne 1 -or $configVersions[0].Value -cnotmatch "^\s*\`$AppVersion\s*=\s*'$expectedVersion'\s*$" -or
+    if ($configVersions.Count -ne 1 -or $configVersions[0].Value -cnotmatch "^\s*\`$script:AppVersion\s*=\s*'$expectedVersion'\s*$" -or
         $startupLogs.Count -ne 1 -or $startupLogs[0].Value -cnotmatch "^echo \[Asan_PC_NetConfig $expectedVersion Startup\]$") {
         throw 'VERSION, AppVersion and the launcher startup log must match.'
     }
@@ -168,7 +173,7 @@ if ($psPayload -match 'Import-Csv[^\r\n]*-LiteralPath') {
     throw "Forbidden PS 5.1 pattern detected: 'Import-Csv -LiteralPath' is unsupported in PS 5.1."
 }
 
-$stripped = Strip-PsStringsAndComments -Code $psPayload
+$stripped = Get-PsCodeText -Code $psPayload
 $bDiff = ($stripped.ToCharArray() | Where-Object { $_ -eq '{' }).Count - ($stripped.ToCharArray() | Where-Object { $_ -eq '}' }).Count
 $pDiff = ($stripped.ToCharArray() | Where-Object { $_ -eq '(' }).Count - ($stripped.ToCharArray() | Where-Object { $_ -eq ')' }).Count
 $kDiff = ($stripped.ToCharArray() | Where-Object { $_ -eq '[' }).Count - ($stripped.ToCharArray() | Where-Object { $_ -eq ']' }).Count

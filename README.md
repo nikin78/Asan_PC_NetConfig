@@ -1,7 +1,7 @@
 # Asan_PC_NetConfig
 
 병원 PC 교체 시 기존 장비의 네트워크·컴퓨터 이름·작업 그룹을 백업하고, 자산 DB와 대조해 새 장비에 복원하는 현장 도구입니다.
-현재 소스 버전은 **v6.1.0**입니다. 정식 배포 시 비공개 GitHub Release에서 `Asan_PC_NetConfig.bat`와 `SHA256SUMS.txt`를 내려받으세요. Windows 10/11의 기본 Windows PowerShell 5.1에서 별도 설치 없이 실행하며, UAC 관리자 권한 승인이 필요합니다.
+현재 소스 버전은 **v6.1.1**입니다. 정식 배포 시 비공개 GitHub Release에서 `Asan_PC_NetConfig.bat`와 `SHA256SUMS.txt`를 내려받으세요. Windows 10/11의 기본 Windows PowerShell 5.1에서 별도 설치 없이 실행하며, UAC 관리자 권한 승인이 필요합니다.
 
 ## 실행 구조와 현장 제약
 

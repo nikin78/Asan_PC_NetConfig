@@ -1,9 +1,14 @@
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive messages belong on the host stream.')]
+param()
+
 # ============================================================================
 # IPv4 4중 강화 적용 엔진 (Numeric InterfaceIndex + NIC 리셋 + 2중 실시간 검증)
 # ============================================================================
 
 function Set-AsanAdapterEnabled {
+    [CmdletBinding(SupportsShouldProcess)]
     param($Nic, [bool]$Enabled)
+    if (-not $PSCmdlet.ShouldProcess($Nic.Name, "Set adapter enabled state to $Enabled")) { return }
     if (-not $Nic.DotNetAdapter) {
         try {
             if ($Enabled) {
@@ -12,7 +17,7 @@ function Set-AsanAdapterEnabled {
                 $Nic | Disable-NetAdapter -Confirm:$false -ErrorAction Stop | Out-Null
             }
             return
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
     }
     $state = if ($Enabled) { 'ENABLED' } else { 'DISABLED' }
     $result = Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments "interface set interface name=`"$($Nic.Name)`" admin=$state"
@@ -20,19 +25,21 @@ function Set-AsanAdapterEnabled {
 }
 
 function Reset-WiredAdapter {
+    [CmdletBinding(SupportsShouldProcess)]
     param($Nic)
     if ((Get-AdapterConnectionType -Nic $Nic) -ne 'WIRED' -or (Test-IsExcludedAdapter -Nic $Nic)) {
         Write-Warning '리셋할 유선 어댑터를 찾을 수 없습니다.'
         return $false
     }
 
+    if (-not $PSCmdlet.ShouldProcess($Nic.Name, 'Restart wired adapter')) { return $false }
     Write-Host "  유선 어댑터 [$($Nic.Name)] 재시작 중..." -ForegroundColor Yellow
     try {
-        Set-AsanAdapterEnabled -Nic $Nic -Enabled $false
+        Set-AsanAdapterEnabled -Nic $Nic -Enabled $false -Confirm:$false
         try {
             Start-Sleep -Milliseconds 1500
         } finally {
-            Set-AsanAdapterEnabled -Nic $Nic -Enabled $true
+            Set-AsanAdapterEnabled -Nic $Nic -Enabled $true -Confirm:$false
         }
         return $true
     } catch {
@@ -91,8 +98,10 @@ function Show-Asan3062Card {
 }
 
 function Restart-WiredAdapterAndTestActivation {
+    [CmdletBinding(SupportsShouldProcess)]
     param($Nic, [string]$Gateway)
-    if (Reset-WiredAdapter -Nic $Nic) { Start-Sleep -Seconds 4 }
+    if (-not $PSCmdlet.ShouldProcess($Nic.Name, 'Restart wired adapter and verify connectivity')) { return $false }
+    if (Reset-WiredAdapter -Nic $Nic -Confirm:$false) { Start-Sleep -Seconds 4 }
     return (Test-AsanActivationPing -Gateway $Gateway)
 }
 
@@ -104,7 +113,8 @@ function Test-RegistryMatchesTarget {
     return ($RegObj.EnableDHCP -eq 0 -and $RegObj.IP -eq $TargetIp -and $RegObj.Subnet -eq $FixedSubnetMask -and $RegObj.Gateway -eq $TargetGw -and $dnsOk)
 }
 
-function Apply-And-Verify-IPv4 {
+function Set-AsanStaticIPv4 {
+    [CmdletBinding(SupportsShouldProcess)]
     param(
         $Nic,
         [string]$TargetIp,
@@ -127,13 +137,18 @@ function Apply-And-Verify-IPv4 {
         return $false
     }
 
+    if (-not $PSCmdlet.ShouldProcess($nicName, "Set IPv4 address $TargetIp and DNS")) {
+        if ($Detailed) { return [pscustomobject]@{ Status = 'Failed' } }
+        return $false
+    }
+
     Write-Host "  -> [1단계] 어댑터 [$nicName (Index=$ifIdx)] 기존 DHCP 및 Active/Persistent 설정 초기화..." -ForegroundColor Yellow
     foreach ($store in @('ActiveStore', 'PersistentStore')) {
         try {
             Set-NetIPInterface -InterfaceIndex $ifIdx -AddressFamily IPv4 -Dhcp Disabled -PolicyStore $store -ErrorAction SilentlyContinue
             Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -PolicyStore $store -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
             Get-NetRoute -InterfaceIndex $ifIdx -DestinationPrefix '0.0.0.0/0' -PolicyStore $store -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
     }
 
     Write-Host "  -> [2단계] 4중 엔진 교차 적용 (Netsh[Index] -> NetTCPIP -> WMI -> Registry 보정)..." -ForegroundColor Yellow
@@ -159,8 +174,8 @@ function Apply-And-Verify-IPv4 {
         if (-not $hasActIp) {
             New-NetIPAddress -InterfaceIndex $ifIdx -IPAddress $TargetIp -PrefixLength $FixedPrefixLen -DefaultGateway $TargetGw -ErrorAction SilentlyContinue | Out-Null
         }
-    } catch {}
-    try { Set-DnsClientServerAddress -InterfaceIndex $ifIdx -ServerAddresses @($FixedDnsPrimary, $FixedDnsSecond) -ErrorAction SilentlyContinue } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
+    try { Set-DnsClientServerAddress -InterfaceIndex $ifIdx -ServerAddresses @($FixedDnsPrimary, $FixedDnsSecond) -ErrorAction SilentlyContinue } catch { Write-Verbose $_.Exception.Message }
 
     # 엔진 3: 레지스트리 중간 확인 후 미흡 시 WMI CIM 보강
     $regMid = Get-AdapterRegistryIPv4 -Nic $Nic
@@ -172,7 +187,7 @@ function Apply-And-Verify-IPv4 {
                 Invoke-CimMethod -InputObject $wmiNic -MethodName SetGateways  -Arguments @{ DefaultIPGateway = [string[]]@($TargetGw); GatewayCostMetric = [uint16[]]@(1) } -ErrorAction SilentlyContinue | Out-Null
                 Invoke-CimMethod -InputObject $wmiNic -MethodName SetDNSServerSearchOrder -Arguments @{ DNSServerSearchOrder = [string[]]@($FixedDnsPrimary, $FixedDnsSecond) } -ErrorAction SilentlyContinue | Out-Null
             }
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
     }
 
     # 엔진 4: 앞선 3개 엔진이 레지스트리 영구 기록에 실패한 경우에만 직접 보정
@@ -184,7 +199,7 @@ function Apply-And-Verify-IPv4 {
             Set-ItemProperty -LiteralPath $regMid2.RegPath -Name 'SubnetMask'     -Value ([string[]]@($FixedSubnetMask)) -Type MultiString -ErrorAction SilentlyContinue
             Set-ItemProperty -LiteralPath $regMid2.RegPath -Name 'DefaultGateway' -Value ([string[]]@($TargetGw)) -Type MultiString -ErrorAction SilentlyContinue
             Set-ItemProperty -LiteralPath $regMid2.RegPath -Name 'NameServer'     -Value "$FixedDnsPrimary,$FixedDnsSecond" -Type String -ErrorAction SilentlyContinue
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
     }
 
     # 3단계: 유선은 어댑터 강제 리셋, 무선은 802.1X ASAN 인증 세션 유지 우선
@@ -203,14 +218,14 @@ function Apply-And-Verify-IPv4 {
         $activeAddresses = @(); $actGw = ''; $actDns = @()
         try {
             $activeAddresses = @(Get-NetIPAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction Stop)
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
         try {
             $actCfg = Get-NetIPConfiguration -InterfaceIndex $ifIdx -ErrorAction Stop
             $actGw  = if ($actCfg.IPv4DefaultGateway) { [string](@($actCfg.IPv4DefaultGateway)[0].NextHop) } else { '' }
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
         try {
             $actDns = @((Get-DnsClientServerAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses)
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
         if ($activeAddresses.Count -eq 0 -or -not $actGw -or $actDns.Count -eq 0) {
             $fallback = Get-AsanDotNetIPv4 -Nic $Nic
             if ($fallback) {

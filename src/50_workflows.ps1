@@ -1,3 +1,7 @@
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive messages belong on the host stream.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='The console entry point delegates mutations to interactive workflows.', Scope='Function', Target='^Start-AsanConsole$')]
+param()
+
 function Select-AssetDbMatch {
     param([string]$OldId, [string]$IpAddress)
     $match = Find-AssetRecord -OldId $OldId -IpAddress $IpAddress
@@ -159,7 +163,23 @@ function Invoke-NetConfigBackup {
 # ============================================================================
 # [2] & [3] 복원 및 수정 실행 (DB 매칭 + OldID 승계 + 유/무선 게이트 + 예약 검증)
 # ============================================================================
-function Get-AsanBackupJsonFiles {
+function Remove-AsanBackupJsonFile {
+    [CmdletBinding(SupportsShouldProcess)]
+    param($File)
+    $path = $File.FullName
+    if ($File.Name -notlike 'AsanNetBackup_*.json' -or -not (Test-FixedAssetDbPath $path)) {
+        throw '고정 로컬 디스크에 있는 AsanNetBackup JSON만 정리할 수 있습니다.'
+    }
+    $current = Get-Item -LiteralPath $path -ErrorAction Stop
+    if ($current.LastWriteTimeUtc -ne $File.LastWriteTimeUtc -or $current.Length -ne $File.Length) {
+        throw '백업을 불러온 뒤 파일이 변경되었습니다. 파일을 다시 확인하세요.'
+    }
+    if ($PSCmdlet.ShouldProcess($path, 'Remove used backup')) {
+        Remove-Item -LiteralPath $path -ErrorAction Stop
+    }
+}
+
+function Get-AsanBackupJsonFile {
     $candidates = New-Object System.Collections.Generic.List[IO.FileInfo]
     $searchDirs = @(
         [Environment]::GetFolderPath('Desktop'),
@@ -184,7 +204,7 @@ function Get-AsanBackupJsonFiles {
 }
 
 function Select-BackupJsonFile {
-    $candidates = @(Get-AsanBackupJsonFiles)
+    $candidates = @(Get-AsanBackupJsonFile)
 
     if ($candidates.Count -eq 0) {
         Write-Host ''
@@ -259,7 +279,13 @@ function Invoke-DashboardWiredReset {
 }
 
 function Set-AsanComputerIdentity {
-    param([string]$TargetWorkgroup, [string]$TargetName, [switch]$Detailed)
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$TargetWorkgroup, [string]$TargetName, [switch]$Detailed, [switch]$Interactive)
+
+    if (-not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, "Set computer name to $TargetName and workgroup to $TargetWorkgroup")) {
+        if ($Detailed) { return [pscustomobject]@{ NeedReboot = $false; ManualRequired = $true } }
+        return $false
+    }
 
     $needReboot = $false
     $manualRequired = $false
@@ -268,7 +294,7 @@ function Set-AsanComputerIdentity {
     try {
         if ((Get-AsanWorkgroup) -ine $TargetWorkgroup) {
             $change = Add-Computer -WorkgroupName $TargetWorkgroup -PassThru -ErrorAction Stop
-            if ($Detailed -and -not $change.HasSucceeded) { throw 'Windows에서 작업그룹 변경을 확인하지 못했습니다.' }
+            if (-not $change.HasSucceeded) { throw 'Windows에서 작업그룹 변경을 확인하지 못했습니다.' }
             $needReboot = $true
             Write-Host "        -> 작업 그룹 [$TargetWorkgroup] 변경을 요청했습니다." -ForegroundColor Green
         } else {
@@ -291,7 +317,7 @@ function Set-AsanComputerIdentity {
         $manualRequired = $true
     }
 
-    if ($Detailed) {
+    if ($Detailed -and -not $Interactive) {
         return [pscustomobject]@{ NeedReboot = $needReboot; ManualRequired = $manualRequired }
     }
 
@@ -302,12 +328,16 @@ function Set-AsanComputerIdentity {
             try {
                 Start-Process 'sysdm.cpl' -ErrorAction Stop
                 $completed = ([string](Read-Host '  변경을 저장했습니까? (Y=저장 완료 / Enter=건너뛰기)')).Trim()
-                if ($completed -ieq 'Y') { $needReboot = $true }
+                if ($completed -ieq 'Y') {
+                    $needReboot = $true
+                    $manualRequired = $false
+                }
             } catch {
                 Write-Warning "시스템 속성을 열 수 없습니다. 실행 창에서 sysdm.cpl을 여세요. $($_.Exception.Message)"
             }
         }
     }
+    if ($Detailed) { return [pscustomobject]@{ NeedReboot = $needReboot; ManualRequired = $manualRequired } }
     return $needReboot
 }
 
@@ -586,7 +616,7 @@ function Invoke-NetConfigRestore {
                 Write-Host '  [오류] 올바른 IPv4 형식(예: 172.25.152.1 또는 .254)으로 입력하세요.' -ForegroundColor Red
             }
         } elseif ($editChoice -eq '4') {
-            $allNics = @(Get-AllValidAdapters -TypeFilter 'ALL')
+            $allNics = @(Get-ValidAsanAdapter -TypeFilter 'ALL')
             if ($allNics.Count -eq 0) {
                 Write-Host '  [오류] 선택 가능한 유선/무선 물리 어댑터가 없습니다.' -ForegroundColor Red
                 Start-Sleep -Seconds 1.5
@@ -653,10 +683,10 @@ function Invoke-NetConfigRestore {
     Write-Host '  [1/3] 고정 IPv4 / 게이트웨이 / DNS 적용 및 실시간 검증...' -ForegroundColor Yellow
 
     while ($true) {
-        $ipOk = Apply-And-Verify-IPv4 -Nic $selectedNic -TargetIp $targetIp -TargetGw $targetGw -IsWifi $finalIsWifi
+        $ipOk = Set-AsanStaticIPv4 -Nic $selectedNic -TargetIp $targetIp -TargetGw $targetGw -IsWifi $finalIsWifi
         if ($ipOk) { break }
 
-        try { Set-Clipboard -Value $targetIp } catch {}
+        try { Set-Clipboard -Value $targetIp } catch { Write-Verbose $_.Exception.Message }
         Write-Host ''
         Write-Host '  [주의] IPv4 설정이 아직 활성 스택에 완전히 반영되지 않았습니다!' -ForegroundColor Red
         Write-Host "         (IP 주소 [$targetIp] 를 클립보드에 복사해 두었습니다)" -ForegroundColor Yellow
@@ -679,7 +709,7 @@ function Invoke-NetConfigRestore {
     if (-not (Invoke-AsanActivationCheck -Nic $selectedNic -IpAddress $targetIp -Gateway $targetGw -OldName $reportOldId -NewName $targetName)) { return }
 
     Write-Host ''
-    $needReboot = Set-AsanComputerIdentity -TargetWorkgroup $targetWg -TargetName $targetName
+    $identity = Set-AsanComputerIdentity -TargetWorkgroup $targetWg -TargetName $targetName -Detailed -Interactive
 
     $script:NetClientRegistration = [pscustomobject]@{
         Name = $targetName
@@ -688,19 +718,26 @@ function Invoke-NetConfigRestore {
     }
     Show-NetClientRegistrationHelper -Registration $script:NetClientRegistration
     Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
-    Write-Host '  [모든 설정 작업 완료]' -ForegroundColor Green
+    if ($ipOk -and -not $identity.ManualRequired) {
+        Write-Host '  [모든 설정 작업 완료]' -ForegroundColor Green
+    } else {
+        Write-Warning '자동 검증이 완료되지 않았습니다. IPv4와 컴퓨터 이름 및 작업그룹을 확인하세요.'
+    }
 
-    if (($selectedSrc -is [IO.FileInfo]) -and (Test-FixedAssetDbPath -Path $selectedSrc.FullName) -and
+    if ($ipOk -and -not $identity.ManualRequired -and $selectedSrc -is [IO.FileInfo] -and
+        $selectedSrc.Name -like 'AsanNetBackup_*.json' -and (Test-FixedAssetDbPath -Path $selectedSrc.FullName) -and
         (Test-Path -LiteralPath $selectedSrc.FullName)) {
         Write-Host ''
         $delBakAns = ([string](Read-Host "  복원에 사용한 임시 백업 파일($($selectedSrc.Name))을 이 PC에서 삭제할까요? (Y=삭제 / Enter=유지)")).Trim()
         if ($delBakAns -ieq 'Y') {
-            Remove-Item -LiteralPath $selectedSrc.FullName -Force -ErrorAction SilentlyContinue
-            Write-Host "  -> 임시 백업 파일 삭제 완료: $($selectedSrc.FullName)" -ForegroundColor Green
+            try {
+                Remove-AsanBackupJsonFile -File $selectedSrc
+                Write-Host "  -> 임시 백업 파일 삭제 완료: $($selectedSrc.FullName)" -ForegroundColor Green
+            } catch { Write-Warning "임시 백업 파일 정리 실패: $($_.Exception.Message)" }
         }
     }
 
-    if ($needReboot) {
+    if ($identity.NeedReboot) {
         Write-Host '  * 컴퓨터 이름 및 작업 그룹을 최종 반영하려면 재부팅이 필요합니다.' -ForegroundColor Yellow
         $rbAns = ([string](Read-Host '  지금 바로 PC를 재부팅하시겠습니까? (Y=즉시 재부팅 / N=나중에 재부팅)')).Trim()
         if ($rbAns -ieq 'Y') {
@@ -794,9 +831,9 @@ function Invoke-AssetDbUpdate {
 
     try {
         Write-Host '  자산 데이터를 읽는 중...' -ForegroundColor Gray
-        $records = Import-AssetDbUpdateFiles -Paths $paths.ToArray()
+        $records = Import-AssetDbUpdate -Paths $paths.ToArray()
         $saved = Save-AssetDbUpdate -Records $records
-        Set-AsanAssetDbRecords -Records $records
+        Set-AsanAssetDbIndex -Records $records
         $script:DbSourceKind = 'UPDATED_DB'
         $script:DbStatusText = "내장 DB 갱신됨 (총 $($records.Count)대)"
         Write-Host "  [갱신 완료] $($saved.Path)" -ForegroundColor Green
@@ -858,7 +895,7 @@ function Show-DbQuickLookup {
 # ============================================================================
 function Start-AsanConsole {
     Write-Host '  관리번호 DB 및 시스템 정보 로드 중...' -ForegroundColor Gray
-    Load-AsanAssetDB
+    Import-AsanAssetDB
 
     while ($true) {
         $info = Get-CurrentSystemNetInfo

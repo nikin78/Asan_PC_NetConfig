@@ -1,3 +1,6 @@
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='Record construction and indexing are entirely in memory.', Scope='Function', Target='^(New-AssetDbRecord|Set-AsanAssetDbIndex)$')]
+param()
+
 # ============================================================================
 # 정제 외부 CSV, 내장 DB 및 원본 CSV 로더
 # ============================================================================
@@ -91,14 +94,14 @@ function Merge-AssetDbRecord {
     }
 }
 
-function Set-AsanAssetDbRecords {
+function Set-AsanAssetDbIndex {
     param([hashtable]$Records)
     $script:AssetByOldId = $Records
     $script:AssetByIp = @{}
     foreach ($record in $Records.Values) { Add-AssetIpRecord -Record $record }
 }
 
-function Add-AssetRowsFromLines {
+function Add-AssetCsvRow {
     param([System.Collections.Generic.IEnumerable[string]]$Lines)
 
     $headerCols = $null
@@ -187,7 +190,7 @@ function Import-EmbeddedAssetDB {
         while ($null -ne ($line = $csvReader.ReadLine())) {
             $lines.Add($line)
         }
-        Add-AssetRowsFromLines -Lines $lines
+        Add-AssetCsvRow -Lines $lines
         if ($script:AssetByOldId.Count -eq 0) { throw '내장 DB에 자산 레코드가 없습니다.' }
         return $true
     } finally {
@@ -197,7 +200,7 @@ function Import-EmbeddedAssetDB {
     }
 }
 
-function Load-AsanAssetDB {
+function Import-AsanAssetDB {
     $script:AssetByOldId = @{}
     $script:AssetByIp    = @{}
     $script:DbSourceKind = 'NONE'
@@ -225,7 +228,7 @@ function Load-AsanAssetDB {
     if ($dbFile) {
         try {
             $lines = [IO.File]::ReadLines($dbFile, [Text.Encoding]::UTF8)
-            Add-AssetRowsFromLines -Lines $lines
+            Add-AssetCsvRow -Lines $lines
             if ($script:AssetByOldId.Count -eq 0) { throw '외부 DB에 자산 레코드가 없습니다.' }
             $mappedCnt = @($script:AssetByOldId.Values | Where-Object { $_.NewID -ne '' }).Count
             $script:DbSourceKind = 'EXTERNAL_CSV'
@@ -263,7 +266,7 @@ function Load-AsanAssetDB {
 
     if ($rawCsvs.Count -gt 0) {
         try {
-            Set-AsanAssetDbRecords (Import-AssetDbUpdateFiles -Paths $rawCsvs.FullName)
+            Set-AsanAssetDbIndex (Import-AssetDbUpdate -Paths $rawCsvs.FullName)
             $mappedCnt = @($script:AssetByOldId.Values | Where-Object { $_.NewID -ne '' }).Count
             $script:DbSourceKind = 'RAW_CSV'
             $script:DbStatusText = "원본 CSV 직접 로드 (총 $($script:AssetByOldId.Count)대 / 교체매칭 ${mappedCnt}건)"
@@ -292,7 +295,7 @@ function Find-AssetRecord {
     return [pscustomobject]@{ Found = $false; MatchBy = ''; Record = $null; Candidates = @() }
 }
 
-function Get-RawAssetColumns {
+function Get-RawAssetColumnMap {
     param([string[]]$Upper, [string[]]$Lower)
 
     $columns = @{}
@@ -333,7 +336,7 @@ function Add-RawAssetRow {
         $old = if ($columns.ContainsKey('OldID')) { ([string]$Cells[$columns.OldID]).Trim().TrimEnd('_') }
         if ([string]$old -notmatch $OldAssetRegex) {
             if ([string]::IsNullOrWhiteSpace(($Cells -join ''))) { return }
-            $detected = Get-RawAssetColumns -Upper $State.Previous -Lower $Cells
+            $detected = Get-RawAssetColumnMap -Upper $State.Previous -Lower $Cells
             if ($detected.ContainsKey('OldID')) { $State.Columns = $detected }
             $State.Previous = $Cells
             return
@@ -392,7 +395,7 @@ function Read-AssetDbCsv {
     }
 }
 
-function Import-AssetDbUpdateFiles {
+function Import-AssetDbUpdate {
     param([string[]]$Paths)
 
     if ($Paths.Count -eq 1 -and [IO.Path]::GetExtension($Paths[0]) -ieq '.xlsx') {
@@ -448,7 +451,7 @@ function Read-AssetXmlText {
     } finally { $node.Dispose() }
 }
 
-function Read-AssetXlsxRelations {
+function Read-AssetXlsxRelation {
     param($Zip)
     $parts = @{}
     $reader = Open-AssetZipXml -Zip $Zip -EntryPath 'xl/_rels/workbook.xml.rels'
@@ -519,7 +522,7 @@ function Read-AssetXlsxSheet {
 
 function Read-AssetXlsxZip {
     param($Zip)
-    $parts = Read-AssetXlsxRelations -Zip $Zip
+    $parts = Read-AssetXlsxRelation -Zip $Zip
     $shared = [Collections.Generic.List[string]]::new()
     if ($parts.SharedStrings) {
         $reader = Open-AssetZipXml -Zip $Zip -EntryPath $parts.SharedStrings
@@ -600,10 +603,10 @@ function Read-AssetWorkbookWithExcel {
     } catch {
         throw "Excel에서 통합 문서를 읽을 수 없습니다. $($_.Exception.Message)"
     } finally {
-        if ($book) { try { $book.Close($false) } catch {} }
-        if ($excel) { try { $excel.Quit() } catch {} }
+        if ($book) { try { $book.Close($false) } catch { Write-Verbose $_.Exception.Message } }
+        if ($excel) { try { $excel.Quit() } catch { Write-Verbose $_.Exception.Message } }
         foreach ($comObject in $sheets, $book, $books, $excel) {
-            if ($comObject) { try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($comObject) } catch {} }
+            if ($comObject) { try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($comObject) } catch { Write-Verbose $_.Exception.Message } }
         }
         if ([IO.File]::Exists($copyPath)) {
             try { [IO.File]::Delete($copyPath) }
@@ -635,6 +638,49 @@ function Read-AssetDbWorkbook {
     }
 }
 
+function Get-AsanStorageBus {
+    param([string]$Root)
+    if (-not ('AsanStorageBus' -as [type])) {
+        $compiler = New-Object System.CodeDom.Compiler.CompilerParameters
+        $compiler.CompilerOptions = '/langversion:5'
+        Add-Type -CompilerParameters $compiler -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class AsanStorageBus
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool DeviceIoControl(SafeFileHandle device, uint control,
+        byte[] input, int inputLength, [Out] byte[] output, int outputLength,
+        out int transferred, IntPtr overlapped);
+
+    public static int Read(string volume)
+    {
+        const uint queryStorageProperty = 0x002D1400;
+        const int busTypeOffset = 28;
+        // A zeroed StorageDeviceProperty query requests the standard descriptor.
+        byte[] query = new byte[12];
+        byte[] descriptor = new byte[4096];
+        using (SafeFileHandle handle = CreateFile(volume, 0, 7, IntPtr.Zero, 3, 0, IntPtr.Zero))
+        {
+            int returned;
+            if (handle.IsInvalid || !DeviceIoControl(handle, queryStorageProperty, query, query.Length,
+                descriptor, descriptor.Length, out returned, IntPtr.Zero) || returned < busTypeOffset + 4)
+                return 0;
+            return BitConverter.ToInt32(descriptor, busTypeOffset);
+        }
+    }
+}
+'@
+    }
+    [AsanStorageBus]::Read(('\\.\' + $Root.TrimEnd('\')))
+}
+
 function Test-FixedAssetDbPath {
     param([string]$Path)
     if (-not $Path -or $Path -notmatch '^[A-Za-z]:\\') { return $false }
@@ -642,10 +688,13 @@ function Test-FixedAssetDbPath {
         $path = [IO.Path]::GetFullPath($Path)
         $root = [IO.Path]::GetPathRoot($path)
         if ([IO.DriveInfo]::new($root).DriveType -ne [IO.DriveType]::Fixed) { return $false }
+        # USB hard disks can report DriveType.Fixed. Only accept known local storage buses.
+        $bus = Get-AsanStorageBus -Root $root
+        if ($bus -notin 1, 2, 3, 8, 10, 11, 17, 18, 19) { return $false }
         while ($path) {
             try {
                 if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { return $false }
-            } catch [IO.FileNotFoundException] {}
+            } catch [IO.FileNotFoundException] { Write-Verbose $_.Exception.Message }
             $path = [IO.Path]::GetDirectoryName($path)
         }
         return $true

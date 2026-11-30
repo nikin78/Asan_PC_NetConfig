@@ -25,7 +25,7 @@ cd /d "%STAGE_DIR%" >nul 2>&1
 set "ASAN_APP_ARGS="
 if /i "%~1"=="--cli" set "ASAN_APP_ARGS=--cli"
 
-echo [Asan_PC_NetConfig v6.1.0 Startup] %DATE% %TIME% > "%STARTLOG%"
+echo [Asan_PC_NetConfig v6.1.1 Startup] %DATE% %TIME% > "%STARTLOG%"
 echo Original: "%ORIGINAL_SELF%" >> "%STARTLOG%"
 echo StageDir: "%STAGE_DIR%" >> "%STARTLOG%"
 

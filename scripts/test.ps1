@@ -1,4 +1,7 @@
-﻿param([string]$EmbeddedBatPath = '')
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification='Local mocks isolate the development PC from native and system mutations.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanWinFormsHost|AsanConsole|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty)|Remove-Net(IPAddress|Route)|New-(NetIPAddress|Object))$')]
+param([string]$EmbeddedBatPath = '')
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -67,17 +70,21 @@ Assert-Equal ($launcher -match '(?s)goto STAGED_ENTRY\s+mkdir "%STAGE_DIR%" >nul
     function Get-ChildItem {
         param([string]$LiteralPath,[string]$Filter,[switch]$Directory,[switch]$File,[switch]$Recurse,[uint32]$Depth,[string]$ErrorAction)
         if ($Directory) { return }
+        Assert-Equal ($File -and $ErrorAction -eq 'SilentlyContinue') $true 'Installer scan selects files and tolerates unreadable folders'
         Assert-Equal ($LiteralPath -eq 'C:\Users\admin' -and $Recurse -and $Depth -eq 3 -and $Filter -eq '자동설정.exe') $true 'Wi-Fi setup discovery searches bounded levels for the GUI-compatible exact filename'
         [pscustomobject]@{ FullName = 'C:\Users\admin\wifi\자동설정.exe' }
     }
-    $OriginalLaunchDir = 'C:\Users\admin'
-    Assert-Equal (Find-AsanWifiSetupExe) 'C:\Users\admin\wifi\자동설정.exe' 'Wi-Fi setup search returns the usable installer'
+    $savedLaunchDir = $script:OriginalLaunchDir
+    $script:OriginalLaunchDir = 'C:\Users\admin'
+    try {
+        Assert-Equal (Find-AsanWifiSetupExe) 'C:\Users\admin\wifi\자동설정.exe' 'Wi-Fi setup search returns the usable installer'
+    } finally { $script:OriginalLaunchDir = $savedLaunchDir }
 }
 
 & {
     $script:entryCalls = [Collections.Generic.List[string]]::new()
     $stubs = {
-        function Start-AsanWinForms {
+        function Start-AsanWinFormsHost {
             param($Definitions)
             if ('Start-AsanConsole' -notin $Definitions.Name) { throw 'GUI definitions missing from the payload AST.' }
             $script:entryCalls.Add('GUI')
@@ -87,7 +94,11 @@ Assert-Equal ($launcher -match '(?s)goto STAGED_ENTRY\s+mkdir "%STAGE_DIR%" >nul
         function Start-AsanConsole { $script:entryCalls.Add('CLI') }
     }
     $entryText = [IO.File]::ReadAllText((Join-Path $root 'src\70_entry.ps1'), [Text.Encoding]::UTF8)
-    $entryPoint = [scriptblock]::Create($stubs.ToString() + [Environment]::NewLine + $entryText)
+    $entryTokens = $entryErrors = $null
+    $entryAst = [Management.Automation.Language.Parser]::ParseInput($entryText, [ref]$entryTokens, [ref]$entryErrors)
+    if ($entryErrors) { throw ($entryErrors -join [Environment]::NewLine) }
+    $entryBody = $entryText.Substring($entryAst.EndBlock.Statements[0].Extent.StartOffset)
+    $entryPoint = [scriptblock]::Create($stubs.ToString() + [Environment]::NewLine + $entryBody)
     $script:simulateGuiFailure = $false
     & $entryPoint
     Assert-Equal ($script:entryCalls -join ',') 'GUI' 'Payload starts the GUI by default'
@@ -163,9 +174,10 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     $fixture = Join-Path $PSScriptRoot ('test-db-' + [guid]::NewGuid().ToString('N'))
     $override = Join-Path $fixture 'Asan_AssetDB.csv'
     $raw = Join-Path $fixture 'sample-작업대상목록.csv'
-    $StageDir = $fixture
-    $OriginalLaunchDir = ''
-    $SelfBatPath = $EmbeddedBatPath
+    $savedStageDir, $savedLaunchDir, $savedSelf = $script:StageDir, $script:OriginalLaunchDir, $script:SelfBatPath
+    $script:StageDir = $fixture
+    $script:OriginalLaunchDir = ''
+    $script:SelfBatPath = $EmbeddedBatPath
 
     function Test-Path {
         param([string]$LiteralPath, [string]$PathType = 'Any')
@@ -176,7 +188,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     try {
         [IO.File]::WriteAllText($raw, "관리번호,IP`r`nC130123H3,192.0.2.5", [Text.Encoding]::UTF8)
         [IO.File]::WriteAllText($override, "OldID,NewID,Dept,Location,DB_IP`r`nC240123H3,,A,1,192.0.2.4`r`nC140123HD,C260123D8,B,2,192.0.2.4", [Text.Encoding]::UTF8)
-        Load-AsanAssetDB
+        Import-AsanAssetDB
         Assert-Equal $script:DbSourceKind 'EXTERNAL_CSV' 'External override has priority'
         & {
             function Read-Host { '2' }
@@ -184,17 +196,23 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
             Assert-Equal $selected.Record.OldID 'C140123HD' 'Explicit duplicate candidate selected'
         }
         [IO.File]::Delete($override)
-        Load-AsanAssetDB
+        Import-AsanAssetDB
         Assert-Equal $script:DbSourceKind 'EMBEDDED_DB' 'Embedded database precedes raw fallback'
-        $SelfBatPath = ''
-        Load-AsanAssetDB
+        $script:SelfBatPath = ''
+        Import-AsanAssetDB
         Assert-Equal $script:DbSourceKind 'RAW_CSV' 'Raw CSV fallback loaded'
         Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.5').Record.OldID 'C130123H3' 'Raw IP indexed'
     } finally {
+        $script:StageDir, $script:OriginalLaunchDir, $script:SelfBatPath = $savedStageDir, $savedLaunchDir, $savedSelf
         [IO.File]::Delete($override)
         [IO.File]::Delete($raw)
         [IO.Directory]::Delete($fixture)
     }
+}
+
+& {
+    function Get-AsanStorageBus { param($Root) if ($Root -eq [IO.Path]::GetPathRoot($PSScriptRoot)) { 7 } }
+    Assert-Equal (Test-FixedAssetDbPath -Path $PSScriptRoot) $false 'USB storage bus is rejected even when DriveType is Fixed'
 }
 
 # Exercise sparse, two-row XLSX headers, shared strings and both replacement columns.
@@ -203,6 +221,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     $base = Join-Path $PSScriptRoot ('test-batch-' + [guid]::NewGuid().ToString('N'))
     $xlsx = "$base.xlsx"
     $bat = "$base.bat"
+    $savedOriginalSelf, $savedSelf = $script:OriginalSelfPath, $script:SelfBatPath
     $backup = $null
     $desktopBat = "$base-desktop.bat"
     $csvPath = "$base-야간.csv"
@@ -252,7 +271,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
             } finally { $zip.Dispose() }
         } finally { $file.Dispose() }
 
-        $records = Import-AssetDbUpdateFiles -Paths $xlsx
+        $records = Import-AssetDbUpdate -Paths $xlsx
         Assert-Equal $records.Count 3 'XLSX merges shifts and skips disabled sheet'
         Assert-Equal $records['C240123H3'].NewID 'C260123D8' 'XLSX day alternate column and underscore'
         Assert-Equal $records['C240123H3'].ReissuedFlag $true 'XLSX replacement underscore sets reissue'
@@ -264,14 +283,14 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         Assert-Equal $records['C130123HD'].NewID 'C260321D8' 'XLSX numeric date replaced by night auxiliary column'
 
         [IO.File]::WriteAllText($csvPath, "관리번호,교체작업필요사항/신규 관리번호`r`nC140123HD_,C260101D8_", [Text.Encoding]::GetEncoding(949))
-        Assert-Equal (Import-AssetDbUpdateFiles -Paths $csvPath)['C140123HD'].NewID 'C260101D8' 'CP949 raw CSV uses the auxiliary column'
+        Assert-Equal (Import-AssetDbUpdate -Paths $csvPath)['C140123HD'].NewID 'C260101D8' 'CP949 raw CSV uses the auxiliary column'
         [IO.File]::WriteAllText($csvPath, "OldID,NewID,Dept`r`nC240123H3_,C260200D8_,`"외래, 진료`"", [Text.Encoding]::UTF8)
-        Assert-Equal (Import-AssetDbUpdateFiles -Paths $csvPath)['C240123H3'].Dept '외래, 진료' 'Clean CSV preserves quoted department'
+        Assert-Equal (Import-AssetDbUpdate -Paths $csvPath)['C240123H3'].Dept '외래, 진료' 'Clean CSV preserves quoted department'
 
         $marker = '##__POWERSHELL_' + 'PAYLOAD__'
         $template = "@echo off`r`n$marker`r`nWrite-Host test`r`n"
         [IO.File]::WriteAllText($bat, $template, [Text.UTF8Encoding]::new($false))
-        $OriginalSelfPath = $bat
+        $script:OriginalSelfPath = $bat
         $result = Save-AssetDbUpdate -Records $records
         $backup = $result.BackupPath
         Assert-Equal $result.Path $bat 'Fixed original is updated in place'
@@ -290,19 +309,20 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
                 Assert-Equal $waits[0] 150 'Atomic DB replacement retries a temporary file lock'
             } finally { $readLock.Dispose() }
         }
-        Set-AsanAssetDbRecords @{}
+        Set-AsanAssetDbIndex @{}
         Assert-Equal (Import-EmbeddedAssetDB -BatPath $desktopBat) $true 'Updated batch DB reloads from RAM'
         Assert-Equal $script:AssetByOldId['C240123H3'].Location '야간 위치, 2층' 'Updated batch preserves quoted CSV fields'
         Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.5').Candidates.Count 2 'Updated batch retains duplicate IP choices'
 
         & {
-            $OriginalSelfPath = '\\test.invalid\share\original.bat'
-            $SelfBatPath = $bat
+            $script:OriginalSelfPath = '\\test.invalid\share\original.bat'
+            $script:SelfBatPath = $bat
             function Test-FixedAssetDbPath { param($Path) return $Path -notlike '\\*' }
             function Write-AssetDbBatch {
                 param($SourcePath, $TargetPath, $BackupPath, $Records)
                 Assert-Equal $SourcePath $bat 'Network original uses local staged batch'
                 Assert-Equal (Split-Path -Leaf $TargetPath) "Asan_PC_NetConfig_Updated_$(Get-Date -Format 'yyyyMMdd').bat" 'Network original exports dated desktop batch'
+                Assert-Equal $Records.Count 3 'Desktop export receives all records'
                 Assert-Equal $BackupPath '' 'Desktop export has no original backup'
             }
             $null = Save-AssetDbUpdate -Records $records
@@ -314,6 +334,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
             Assert-Equal (Read-AssetDbWorkbook -Path $xlsx).Invoked $xlsx 'Invalid ZIP dispatches to Excel fallback'
         }
     } finally {
+        $script:OriginalSelfPath, $script:SelfBatPath = $savedOriginalSelf, $savedSelf
         foreach ($path in $xlsx, $bat, $backup, $desktopBat, $csvPath) { if ($path) { [IO.File]::Delete($path) } }
     }
 }
@@ -334,7 +355,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         }
         throw 'Registry value unavailable'
     }
-    function Get-AsanDotNetAdapters { $mockNic }
+    function Get-AsanDotNetAdapter { $mockNic }
     function Get-AsanDotNetIPv4 { $dotNet }
     function Get-PendingComputerName { '' }
 
@@ -383,13 +404,21 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     $answers.Enqueue('')
     Assert-Equal (Set-AsanComputerIdentity -TargetWorkgroup 'TESTGROUP' -TargetName 'ASAN-TEST') $false 'Manual identity path continues with Stop preference'
     Assert-Equal ($calls -join ',') 'Add,Rename,sysdm.cpl' 'Failed identity changes lead to one sysdm.cpl prompt'
+
+    function Add-Computer { [pscustomobject]@{ HasSucceeded = $false } }
+    $answers.Enqueue('')
+    $result = Set-AsanComputerIdentity -TargetWorkgroup 'TESTGROUP' -TargetName 'ASAN-TEST' -Detailed -Interactive
+    Assert-Equal $result.ManualRequired $true 'CLI preserves the manual-required result after an unsuccessful workgroup change'
+    Assert-Equal $result.NeedReboot $false 'Failed identity actions do not request a restart'
 }
 
 if (Get-Module -ListAvailable PSScriptAnalyzer) {
-    $critical = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.ps1' | ForEach-Object {
-        Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error
+    $scanPaths = (Join-Path $root 'src'), $PSScriptRoot
+    $diagnostics = @(Get-ChildItem -LiteralPath $scanPaths -Filter '*.ps1' | ForEach-Object {
+        Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error,Warning,ParseError
     })
-    Assert-Equal $critical.Count 0 'PSScriptAnalyzer reports zero errors'
+    if ($diagnostics) { $diagnostics | Format-Table ScriptName, Line, RuleName | Out-Host }
+    Assert-Equal $diagnostics.Count 0 'PSScriptAnalyzer reports zero errors and warnings'
 } else {
     Write-Host '[SKIP] PSScriptAnalyzer is not installed'
 }
@@ -433,7 +462,7 @@ $script:addressStates = New-Object System.Collections.Generic.Queue[string]
 foreach ($state in 'Preferred', 'Preferred', 'Preferred', 'Tentative', 'Duplicate') {
     $script:addressStates.Enqueue($state)
 }
-Assert-Equal (Apply-And-Verify-IPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -IsWifi $true) $false 'Tentative address is polled and duplicate IP fails verification'
+Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -IsWifi $true) $false 'Tentative address is polled and duplicate IP fails verification'
 
 & {
     function Set-NetIPInterface { throw 'CIM unavailable' }
@@ -448,7 +477,7 @@ Assert-Equal (Apply-And-Verify-IPv4 -Nic $testNic -TargetIp $testIp -TargetGw $t
         }
     }
     $script:nativeCalls.Clear()
-    Assert-Equal (Apply-And-Verify-IPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -IsWifi $true) $true 'CIM failure uses netsh apply and .NET active verification'
+    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -IsWifi $true) $true 'CIM failure uses netsh apply and .NET active verification'
     Assert-Equal $script:nativeCalls.Count 4 'netsh applies IPv4 and both DNS servers by numeric index'
     Assert-Equal @($script:nativeCalls | Where-Object { $_ -match 'store=(?:active|persistent)$' }).Count 2 'netsh applies both policy stores'
 }

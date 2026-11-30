@@ -1,3 +1,6 @@
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive messages belong on the host stream.')]
+param()
+
 # ============================================================================
 # 어댑터 분류 및 엄격 필터링 (블루투스/가상/VPN 완전 제외, 유선/무선 구분)
 # ============================================================================
@@ -25,7 +28,7 @@ function Get-AdapterConnectionType {
     return 'WIRED'
 }
 
-function Get-AsanDotNetAdapters {
+function Get-AsanDotNetAdapter {
     try {
         $adapters = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
     } catch { return }
@@ -44,7 +47,7 @@ function Get-AsanDotNetAdapters {
                 MacAddress = $adapter.GetPhysicalAddress().ToString()
                 DotNetAdapter = $true
             }
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
     }
 }
 
@@ -53,8 +56,8 @@ function Get-AsanNetAdapter {
     try {
         $nic = Get-NetAdapter -InterfaceIndex $InterfaceIndex -ErrorAction Stop
         if ($nic) { return $nic }
-    } catch {}
-    return @(Get-AsanDotNetAdapters | Where-Object { $_.ifIndex -eq $InterfaceIndex })[0]
+    } catch { Write-Verbose $_.Exception.Message }
+    return @(Get-AsanDotNetAdapter | Where-Object { $_.ifIndex -eq $InterfaceIndex })[0]
 }
 
 function Get-AsanDotNetIPv4 {
@@ -80,18 +83,18 @@ function Get-AsanDotNetIPv4 {
                 Dns = @($properties.DnsAddresses | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.ToString() })
             }
         }
-    } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
 }
 
-function Get-AllValidAdapters {
+function Get-ValidAsanAdapter {
     param([ValidateSet('ALL','WIRED','WIFI')][string]$TypeFilter = 'ALL')
 
     $rawNics = @()
     try {
         $rawNics = @(Get-NetAdapter -Physical -ErrorAction Stop)
         if ($rawNics.Count -eq 0) { $rawNics = @(Get-NetAdapter -ErrorAction Stop) }
-    } catch {}
-    if ($rawNics.Count -eq 0) { $rawNics = @(Get-AsanDotNetAdapters) }
+    } catch { Write-Verbose $_.Exception.Message }
+    if ($rawNics.Count -eq 0) { $rawNics = @(Get-AsanDotNetAdapter) }
 
     $valid = @($rawNics | Where-Object { -not (Test-IsExcludedAdapter -Nic $_) })
     if ($TypeFilter -ne 'ALL') {
@@ -105,17 +108,17 @@ function Get-TargetNetAdapter {
     param([ValidateSet('AUTO','WIRED','WIFI')][string]$PreferredType = 'AUTO')
 
     if ($PreferredType -eq 'WIFI') {
-        $wifiNics = @(Get-AllValidAdapters -TypeFilter 'WIFI')
+        $wifiNics = @(Get-ValidAsanAdapter -TypeFilter 'WIFI')
         if ($wifiNics.Count -gt 0) { return $wifiNics[0] }
         return $null
     }
     if ($PreferredType -eq 'WIRED') {
-        $wiredNics = @(Get-AllValidAdapters -TypeFilter 'WIRED')
+        $wiredNics = @(Get-ValidAsanAdapter -TypeFilter 'WIRED')
         if ($wiredNics.Count -gt 0) { return $wiredNics[0] }
         return $null
     }
 
-    $validNics   = @(Get-AllValidAdapters -TypeFilter 'ALL')
+    $validNics   = @(Get-ValidAsanAdapter -TypeFilter 'ALL')
     $validIdxSet = @($validNics | ForEach-Object { $_.ifIndex })
 
     $activeCfg = @()
@@ -188,7 +191,7 @@ function Get-WifiConnectionInfo {
         $result.SSID      = $curSsid
         $result.BSSID     = $curBssid
         $result.State     = $curState
-    } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
     return $result
 }
 
@@ -250,7 +253,7 @@ function Find-AsanWifiSetupExe {
 
 function Initialize-AsanWifiAdapter {
     param($WifiNic)
-    try { Start-Service -Name 'WlanSvc' -ErrorAction SilentlyContinue } catch {}
+    try { Start-Service -Name 'WlanSvc' -ErrorAction SilentlyContinue } catch { Write-Verbose $_.Exception.Message }
     if ($WifiNic.Status -eq 'Disabled') {
         Write-Host "무선 어댑터 $($WifiNic.Name) 활성화 중"
         try {
@@ -327,7 +330,7 @@ function Invoke-AsanWifiPreparation {
     if ($profRes.RawText -match '(?m):\s*ASAN\s*$') {
         Connect-AsanWifiProfile -AdapterName $nicName
     }
-    try { Start-Process 'ms-availablenetworks:' -ErrorAction SilentlyContinue } catch {}
+    try { Start-Process 'ms-availablenetworks:' -ErrorAction SilentlyContinue } catch { Write-Verbose $_.Exception.Message }
 
     Write-Host ''
     Write-Host '  ========================================================================' -ForegroundColor Magenta
@@ -366,7 +369,7 @@ function Invoke-AsanWifiPreparation {
         if ($wAct -ieq 'Q') {
             return $false
         } elseif ($wAct -ieq 'W') {
-            try { Start-Process 'ms-availablenetworks:' -ErrorAction SilentlyContinue } catch {}
+            try { Start-Process 'ms-availablenetworks:' -ErrorAction SilentlyContinue } catch { Write-Verbose $_.Exception.Message }
         } elseif ($wAct -ieq 'A') {
             Connect-AsanWifiProfile -AdapterName $nicName
         } elseif ($wAct -ieq 'S') {
@@ -408,7 +411,7 @@ function Get-PendingComputerName {
         if ($p -and $p.ComputerName -and ($p.ComputerName -ine $env:COMPUTERNAME)) {
             return [string]$p.ComputerName
         }
-    } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
     return ''
 }
 
@@ -447,7 +450,7 @@ public static class AsanLocalJoinInfo
 '@
         }
         return [AsanLocalJoinInfo]::ReadWorkgroup()
-    } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
 }
 
 function Get-AsanWorkgroup {
@@ -455,13 +458,13 @@ function Get-AsanWorkgroup {
         $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
         if ($cs.Workgroup) { return [string]$cs.Workgroup }
         if ($cs.PartOfDomain) { return '' }
-    } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
     $localGroup = Get-AsanLocalWorkgroup
     if ($localGroup) { return $localGroup }
     try {
         $settings = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters' -Name Workgroup -ErrorAction Stop
         return ([string]$settings.Workgroup).Trim()
-    } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
     return ''
 }
 
@@ -489,13 +492,13 @@ function Get-CurrentSystemNetInfo {
         $ipIf = $ipObj = $netCfg = $null
         try {
             $ipIf = Get-NetIPInterface -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction Stop
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
         try {
             $ipObj = @(Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.IPAddress -notmatch '^169\.254\.' })[0]
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
         try {
             $netCfg = Get-NetIPConfiguration -InterfaceIndex $nic.ifIndex -ErrorAction Stop
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
         $dotNetIp = $null
         if (-not $ipIf -or -not $ipObj -or -not $netCfg.IPv4DefaultGateway) { $dotNetIp = Get-AsanDotNetIPv4 -Nic $nic }
         if (-not $ipObj -and $dotNetIp) {

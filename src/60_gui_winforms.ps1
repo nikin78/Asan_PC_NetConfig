@@ -1,10 +1,15 @@
-﻿function Initialize-AsanWinForms {
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These functions construct or update in-memory WinForms controls.', Scope='Function', Target='^(New-Asan(Ui.*|GuiForm)|Set-AsanUi(ButtonState|ControlScale))$')]
+param()
+
+function Initialize-AsanWinFormsHost {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing -ErrorAction Stop
     if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA' -or -not [Environment]::UserInteractive) {
         throw 'WinForms를 시작하려면 대화형 STA 세션이 필요합니다.'
     }
     if (-not ('AsanDesktopDpi' -as [type])) {
-        Add-Type -TypeDefinition @'
+        $compiler = [System.CodeDom.Compiler.CompilerParameters]::new()
+        $compiler.CompilerOptions = '/langversion:5'
+        Add-Type -CompilerParameters $compiler -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class AsanDesktopDpi
@@ -124,7 +129,7 @@ function New-AsanUiButton {
     $button.FlatAppearance.BorderColor = $border
     $button.Tag = @{ Hint = $Hint; Reason = ''; Action = $Click }
     $button.Add_Click({
-        param($src, $ev)
+        param($src)
         try { & $src.Tag.Action $src } catch { Show-AsanUiError $_ }
     })
     $button.Add_Paint({
@@ -148,7 +153,7 @@ function New-AsanUiButton {
     $button
 }
 
-function Register-AsanUiDisabledTips {
+function Register-AsanUiDisabledTip {
     param($Container)
     if ($Container -is [Windows.Forms.Button]) { return }
     $Container.Add_MouseMove({
@@ -163,14 +168,14 @@ function Register-AsanUiDisabledTips {
         }
     })
     $Container.Add_MouseLeave({
-        param($src, $ev)
+        param($src)
         $ui = $script:AsanGui
         if ($ui.HoverButton -and $ui.HoverButton.Parent -eq $src) {
             $ui.Tooltip.Hide($src)
             $ui.HoverButton = $null
         }
     })
-    foreach ($child in $Container.Controls) { Register-AsanUiDisabledTips $child }
+    foreach ($child in $Container.Controls) { Register-AsanUiDisabledTip $child }
 }
 
 function New-AsanUiInput {
@@ -440,14 +445,14 @@ function Add-AsanUiBackupTab {
     $right.Controls.Add((New-AsanUiLabel '동일 IP 자산 선택'),0,2)
     $ui.BackupCandidate = New-AsanUiInput -Choice
     $ui.BackupCandidate.AccessibleName = '백업 DB 중복 후보'
-    $ui.BackupCandidate.Add_SelectionChangeCommitted({ param($src, $ev) Set-AsanUiBackupMatch })
+    $ui.BackupCandidate.Add_SelectionChangeCommitted({ Set-AsanUiBackupMatch })
     $right.Controls.Add($ui.BackupCandidate,0,3)
     $body.Controls.Add($right,1,0)
 
     $ui.SaveLocation = New-AsanUiInput -Choice
     $ui.SaveLocation.AccessibleName = '로컬 저장 위치'
     $ui.SaveLocation.DisplayMember = 'Label'
-    $ui.SaveLocation.Add_SelectedIndexChanged({ param($src, $ev) Sync-AsanUiActions })
+    $ui.SaveLocation.Add_SelectedIndexChanged({ Sync-AsanUiAction })
     $dest = New-AsanUiTable 2 @(34) @(105,-100)
     $dest.Margin = [Windows.Forms.Padding]::new(12, 4, 8, 0)
     $dest.Controls.Add((New-AsanUiLabel '로컬 저장 위치'),0,0)
@@ -471,7 +476,7 @@ function Add-AsanUiRestoreTab {
     $ui.BackupFiles = New-AsanUiInput -Choice
     $ui.BackupFiles.DisplayMember = 'Label'
     $ui.BackupFiles.AccessibleName = '백업 JSON 또는 수동 입력'
-    $ui.BackupFiles.Add_SelectionChangeCommitted({ param($src, $ev) Open-AsanUiRestoreSource })
+    $ui.BackupFiles.Add_SelectionChangeCommitted({ Open-AsanUiRestoreSource })
     $source.Controls.Add($ui.BackupFiles,0,1)
     $ui.BrowseBackup = New-AsanUiButton 'JSON 열기' { Open-AsanUiBackupDialog }
     $source.Controls.Add($ui.BrowseBackup,1,1)
@@ -479,7 +484,7 @@ function Add-AsanUiRestoreTab {
     $ui.Lookup = New-AsanUiInput
     $ui.Lookup.AccessibleName = '구 관리번호 또는 IP 주소'
     $ui.Lookup.Add_KeyDown({
-        param($src, $ev)
+        $ev = $args[1]
         if ($ev.KeyCode -eq 'Enter' -and $script:AsanGui.MatchAsset.Enabled) {
             $ev.SuppressKeyPress = $true
             $script:AsanGui.MatchAsset.PerformClick()
@@ -491,7 +496,7 @@ function Add-AsanUiRestoreTab {
     $source.Controls.Add((New-AsanUiLabel '동일 IP 자산 선택'),0,4)
     $ui.RestoreCandidate = New-AsanUiInput -Choice
     $ui.RestoreCandidate.AccessibleName = '복원 DB 중복 후보'
-    $ui.RestoreCandidate.Add_SelectionChangeCommitted({ param($src, $ev) Set-AsanUiRestoreMatch })
+    $ui.RestoreCandidate.Add_SelectionChangeCommitted({ Set-AsanUiRestoreMatch })
     $source.Controls.Add($ui.RestoreCandidate,0,5)
     $source.SetColumnSpan($ui.RestoreCandidate,2)
     $summary = New-AsanUiTextPanel
@@ -514,20 +519,20 @@ function Add-AsanUiRestoreTab {
         $ui.Fields[$keys[$i]] = $control
     }
     $ui.Fields.Adapter.DisplayMember = 'Label'
-    $ui.Fields.Adapter.Add_SelectedIndexChanged({ param($src, $ev) Sync-AsanUiActions })
-    $ui.Fields.WorkType.Add_SelectionChangeCommitted({ param($src, $ev) Set-AsanUiTargetName })
-    $ui.Fields.Ip.Add_TextChanged({ param($src, $ev) Set-AsanUiGatewaySuggestion })
+    $ui.Fields.Adapter.Add_SelectedIndexChanged({ Sync-AsanUiAction })
+    $ui.Fields.WorkType.Add_SelectionChangeCommitted({ Set-AsanUiTargetName })
+    $ui.Fields.Ip.Add_TextChanged({ Set-AsanUiGatewaySuggestion })
     $ui.Fields.Gateway.Add_TextChanged({
-        param($src, $ev)
+        param($src)
         if (-not $script:AsanGui.SuggestingGateway) { $script:AsanGui.AutoGateway = -not $src.Text.Trim() }
-        Sync-AsanUiActions
+        Sync-AsanUiAction
     })
     $ui.Fields.Gateway.Add_Leave({
-        param($src, $ev)
+        param($src)
         if (-not $src.Text.Trim()) { Set-AsanUiGatewaySuggestion }
     })
     foreach ($key in 'Name','Group') {
-        $ui.Fields[$key].Add_TextChanged({ param($src, $ev) Sync-AsanUiActions })
+        $ui.Fields[$key].Add_TextChanged({ Sync-AsanUiAction })
     }
     $fixed = New-AsanUiLabel "고정 /24  ·  DNS $FixedDnsPrimary / $FixedDnsSecond"
     $fixed.Font = $ui.FontSmall
@@ -561,11 +566,10 @@ function Add-AsanUiDbTab {
     $ui.Search = New-AsanUiInput
     $ui.Search.AccessibleName = '구·신 관리번호 또는 IP 검색'
     $ui.Search.Add_TextChanged({
-        param($src, $ev)
         $ui = $script:AsanGui
         $ui.FilterTimer.Stop()
         $ui.FilterTimer.Start()
-        Sync-AsanUiActions
+        Sync-AsanUiAction
     })
     $tools.Controls.Add($ui.Search,1,0)
     $ui.ClearSearch = New-AsanUiButton '지우기' { $script:AsanGui.Search.Clear() }
@@ -689,7 +693,7 @@ function New-AsanGuiForm {
         $ui.Tabs.Font = $ui.FontTab
         $ui.Tabs.DrawMode = 'OwnerDrawFixed'
         $ui.Tabs.SizeMode = 'Fixed'
-        $ui.Tabs.Add_SelectedIndexChanged({ param($src, $ev) Update-AsanUiLogLayout })
+        $ui.Tabs.Add_SelectedIndexChanged({ Update-AsanUiLogLayout })
         $ui.Tabs.Add_DrawItem({
             param($src, $ev)
             $ui = $script:AsanGui
@@ -713,38 +717,37 @@ function New-AsanGuiForm {
         Add-AsanUiToolsTab
         Set-AsanUiControlScale ($form.CurrentAutoScaleDimensions.Height / 96)
         $ui.TaskTimer.Interval = 120
-        $ui.TaskTimer.Add_Tick({ param($src, $ev) Receive-AsanUiTask })
+        $ui.TaskTimer.Add_Tick({ Receive-AsanUiTask })
         $ui.FilterTimer.Interval = 160
         $ui.FilterTimer.Add_Tick({
-            param($src, $ev)
+            param($src)
             $src.Stop()
             Update-AsanUiSearch
         })
-        $form.Add_KeyDown({ param($src, $ev) Invoke-AsanUiShortcut $ev })
-        $form.Add_Resize({ param($src, $ev) Update-AsanUiLogLayout })
+        $form.Add_KeyDown({ $ev = $args[1]; Invoke-AsanUiShortcut $ev })
+        $form.Add_Resize({ Update-AsanUiLogLayout })
         $form.Add_FormClosing({
-            param($src, $ev)
+            $ev = $args[1]
             if ($script:AsanGui.Active) {
                 $ev.Cancel = $true
                 Set-AsanUiStatus '현재 작업이 끝나면 창을 닫을 수 있습니다.'
             }
         })
         $form.Add_FormClosed({
-            param($src, $ev)
             $script:AsanGui.TaskTimer.Stop()
             $script:AsanGui.FilterTimer.Stop()
         })
-        Register-AsanUiDisabledTips $form
-        Sync-AsanUiActions
+        Register-AsanUiDisabledTip $form
+        Sync-AsanUiAction
         $form.ResumeLayout($true)
         return $form
     } catch {
-        Close-AsanGuiResources
+        Close-AsanGui
         throw
     }
 }
 
-function Close-AsanGuiResources {
+function Close-AsanGui {
     $ui = $script:AsanGui
     if (-not $ui) { return }
     $ui.TaskTimer.Dispose()

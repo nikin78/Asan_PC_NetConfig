@@ -1,4 +1,6 @@
-﻿param([string]$ScreenshotDirectory = '')
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='The fixture changes form fonts and substitutes a computer identity mock.', Scope='Function', Target='^(Set-GuiTestFontScale|Set-AsanComputerIdentity)$')]
+param([string]$ScreenshotDirectory = '')
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -166,7 +168,7 @@ function Confirm-AsanUi {
     throw "Unexpected confirmation: $Title"
 }
 
-Initialize-AsanWinForms
+Initialize-AsanWinFormsHost
 if ($ScreenshotDirectory) {
     $ScreenshotDirectory = [IO.Path]::GetFullPath($ScreenshotDirectory)
     $workspacePrefix = $root.TrimEnd('\') + '\'
@@ -184,13 +186,12 @@ $form = New-AsanGuiForm
 $timer = [Windows.Forms.Timer]::new()
 $timer.Interval = 45
 $form.Add_Shown({
-    param($src, $ev)
     try { Start-AsanUiRefresh } catch { $script:guiTest.Error = $_ }
     $timer.Start()
 })
-$form.Add_FormClosed({ param($src, $ev) $script:guiTest.Closed = $true })
+$form.Add_FormClosed({ $script:guiTest.Closed = $true })
 $timer.Add_Tick({
-    param($src, $ev)
+    param($src)
     $ui = $script:AsanGui
     try {
         if ($script:guiTest.Error) { throw $script:guiTest.Error }
@@ -292,6 +293,6 @@ try {
     Assert-Gui ($script:guiTest.Finished -and $script:guiTest.Closed) 'ShowDialog returns after normal FormClosed'
 } finally {
     $timer.Dispose()
-    Close-AsanGuiResources
+    Close-AsanGui
     foreach ($font in $script:guiTest.OldFonts) { $font.Dispose() }
 }

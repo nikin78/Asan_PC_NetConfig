@@ -1,44 +1,47 @@
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
+param()
+
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 
 # ============================================================================
 # 아산병원 고정 표준값 및 기종 분류 설정
 # ============================================================================
-$AppVersion      = 'v6.1.0'
-$FixedSubnetMask = '255.255.255.0'
-$FixedPrefixLen  = 24
-$FixedDnsPrimary = '10.71.1.5'
-$FixedDnsSecond  = '210.122.171.5'
-$TargetWifiSSID  = 'ASAN'
-$BackupServerIp  = '172.25.152.232'
-$SupportExt      = '3062'
+$script:AppVersion      = 'v6.1.1'
+$script:FixedSubnetMask = '255.255.255.0'
+$script:FixedPrefixLen  = 24
+$script:FixedDnsPrimary = '10.71.1.5'
+$script:FixedDnsSecond  = '210.122.171.5'
+$script:TargetWifiSSID  = 'ASAN'
+$script:BackupServerIp  = '172.25.152.232'
+$script:SupportExt      = '3062'
 
 # 기종 분류 (H3는 관리번호의 취득 연도에 따라 분류)
-$RecycleModels   = @('S8', 'S9', 'D1', 'H1', 'H2', 'H7')
-$DisposalModels  = @('S5', 'H4', 'H5', 'H6', 'H8', 'S4', 'H0', 'HS', 'HD')
+$script:RecycleModels   = @('S8', 'S9', 'D1', 'H1', 'H2', 'H7')
+$script:DisposalModels  = @('S5', 'H4', 'H5', 'H6', 'H8', 'S4', 'H0', 'HS', 'HD')
 
-$OldAssetRegex   = '^C\d{6}([A-Z][A-Z0-9])$'
-$NewAssetRegex   = '^C\d{6}([A-Z]\d)$'
-$RawAssetRegex   = '^C\d{6}[A-Z]\d_?$'
+$script:OldAssetRegex   = '^C\d{6}([A-Z][A-Z0-9])$'
+$script:NewAssetRegex   = '^C\d{6}([A-Z]\d)$'
+$script:RawAssetRegex   = '^C\d{6}[A-Z]\d_?$'
 
 # 스테이징 및 원본 실행 경로 복원
-$StageDir = ([string]$env:ASAN_STAGE_DIR).TrimEnd('\')
-$SelfBatPath = ([string]$env:ASAN_SELF_PATH).Trim()
+$script:StageDir = ([string]$env:ASAN_STAGE_DIR).TrimEnd('\')
+$script:SelfBatPath = ([string]$env:ASAN_SELF_PATH).Trim()
 
-$OriginalLaunchDir = ''
+$script:OriginalLaunchDir = ''
 $origDirFile = if ($StageDir) { Join-Path $StageDir 'orig_dir.txt' } else { '' }
 if ($origDirFile -and (Test-Path -LiteralPath $origDirFile)) {
-    $OriginalLaunchDir = ([IO.File]::ReadAllText($origDirFile, [Text.Encoding]::UTF8)).Trim().TrimEnd('\')
+    $script:OriginalLaunchDir = ([IO.File]::ReadAllText($origDirFile, [Text.Encoding]::UTF8)).Trim().TrimEnd('\')
 }
 
-$OriginalSelfPath = ''
+$script:OriginalSelfPath = ''
 $origSelfFile = if ($StageDir) { Join-Path $StageDir 'orig_self.txt' } else { '' }
 if ($origSelfFile -and (Test-Path -LiteralPath $origSelfFile)) {
-    $OriginalSelfPath = ([IO.File]::ReadAllText($origSelfFile, [Text.Encoding]::UTF8)).Trim()
+    $script:OriginalSelfPath = ([IO.File]::ReadAllText($origSelfFile, [Text.Encoding]::UTF8)).Trim()
 }
 
 # 블루투스 / 가상 / VPN / 터널 어댑터 강력 제외 패턴
-$ExcludedNicPattern = '(?i)Bluetooth|블루투스|Personal Area Network|BTH\\|Loopback|vEthernet|VMware|VirtualBox|Hyper-V|Virtual|Wi-Fi Direct|TAP-Windows|Wintun|WireGuard|OpenVPN|VPN|WAN Miniport|Teredo|ISATAP|6to4|Npcap|Cisco AnyConnect|Fortinet|Pulse|Juniper|Check Point|Mobile Broadband|WWAN|RNDIS'
+$script:ExcludedNicPattern = '(?i)Bluetooth|블루투스|Personal Area Network|BTH\\|Loopback|vEthernet|VMware|VirtualBox|Hyper-V|Virtual|Wi-Fi Direct|TAP-Windows|Wintun|WireGuard|OpenVPN|VPN|WAN Miniport|Teredo|ISATAP|6to4|Npcap|Cisco AnyConnect|Fortinet|Pulse|Juniper|Check Point|Mobile Broadband|WWAN|RNDIS'
 
 # ============================================================================
 # 한글 Windows 네이티브 명령어 CP949 명시 디코딩 실행 헬퍼
