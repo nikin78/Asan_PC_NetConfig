@@ -56,6 +56,23 @@ foreach ($parts in @(@('##__POWERSHELL_', 'PAYLOAD__'), @('##__EMBEDDED_', 'ASSE
 }
 Assert-Equal ($launcher.Contains('__INLINE__ %ASAN_APP_ARGS%') -and $launcher.Contains("' __ELEVATED__ ' + " + '$env:ASAN_APP_ARGS') -and
     $launcher.Contains('-File "%PSTEMP%" %ASAN_APP_ARGS%')) $true 'Launcher forwards --cli through both elevation branches'
+Assert-Equal ($launcher -match '(?s)goto STAGED_ENTRY\s+mkdir "%STAGE_DIR%" >nul 2>&1\s+if errorlevel 1 \(.*?exit /b 1\s+\).*?copy /y' -and
+    $launcher -match '(?s):STARTUP_FAILED\r\n.*?rmdir /s /q "%STAGE_DIR%".*?:STAGED_ENTRY\r\n') $true 'Launcher reserves the fixed stage before writing and cleans up startup failures'
+
+& {
+    function Test-Path {
+        param([string]$LiteralPath)
+        $LiteralPath -eq 'C:\Users\admin'
+    }
+    function Get-ChildItem {
+        param([string]$LiteralPath,[string]$Filter,[switch]$Directory,[switch]$File,[switch]$Recurse,[uint32]$Depth,[string]$ErrorAction)
+        if ($Directory) { return }
+        Assert-Equal ($LiteralPath -eq 'C:\Users\admin' -and $Recurse -and $Depth -eq 3 -and $Filter -eq '자동설정.exe') $true 'Wi-Fi setup discovery searches bounded levels for the GUI-compatible exact filename'
+        [pscustomobject]@{ FullName = 'C:\Users\admin\wifi\자동설정.exe' }
+    }
+    $OriginalLaunchDir = 'C:\Users\admin'
+    Assert-Equal (Find-AsanWifiSetupExe) 'C:\Users\admin\wifi\자동설정.exe' 'Wi-Fi setup search returns the usable installer'
+}
 
 & {
     $script:entryCalls = [Collections.Generic.List[string]]::new()

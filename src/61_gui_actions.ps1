@@ -299,6 +299,7 @@ function Sync-AsanUiActions {
         elseif ($notReady) { $notReady }
         elseif (-not $ui.Fields.Adapter.SelectedItem) { '물리 어댑터를 장착하고 재탐색하세요.' }
         elseif ($ui.MatchStale) { '갱신된 DB로 매칭을 다시 확인하세요.' }
+        elseif ($ui.RestoreMatchedIp -and $ui.Fields.Ip.Text.Trim() -ne $ui.RestoreMatchedIp) { 'IPv4가 변경되었습니다. 조회 조건을 확인하고 자산을 다시 매칭하세요.' }
         elseif ($ui.DuplicatePending) { '동일 IP의 자산을 선택하거나 DB 매칭을 건너뛰세요.' }
         elseif ($ui.Fields.Name.Text.Trim().TrimEnd('_') -notmatch '^(?![0-9]+$)[A-Za-z0-9][A-Za-z0-9-]{0,14}$') { '관리번호를 입력하세요. 문자, 숫자 및 하이픈을 사용할 수 있습니다.' }
         elseif ($ui.Fields.Group.Text.Trim() -notmatch '^[^\x00-\x20\\/:*?"<>|.,;]{1,15}$') { '유효한 작업그룹 이름을 15자 이내로 입력하세요.' }
@@ -687,6 +688,7 @@ function Find-AsanUiRestoreMatch {
     }
     $ui.RestoreBaseName = if ($query) { $query } else { $ui.RestoreOldName }
     $ui.RestoreDbMatch = Find-AssetRecord -OldId $query -IpAddress $ip
+    $ui.RestoreMatchedIp = if ($ui.RestoreDbMatch.MatchBy -eq 'IP주소') { $ip.Trim() }
     $ui.DuplicatePending = $ui.RestoreDbMatch.Candidates.Count -gt 0
     $ui.RestoreCandidate.DisplayMember = 'Label'
     Set-AsanUiComboItems $ui.RestoreCandidate @(Get-AsanUiCandidateItems $ui.RestoreDbMatch.Candidates -Skip)

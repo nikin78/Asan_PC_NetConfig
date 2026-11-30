@@ -238,7 +238,7 @@ function Find-AsanWifiSetupExe {
 
     $uniqueRoots = @($boundedRoots | Select-Object -Unique)
     foreach ($r in $uniqueRoots) {
-        $hits = @(Get-ChildItem -LiteralPath $r -Filter '*자동설정*.exe' -File -Recurse -ErrorAction SilentlyContinue)
+        $hits = @(Get-ChildItem -LiteralPath $r -Filter '자동설정.exe' -File -Recurse -Depth 3 -ErrorAction SilentlyContinue)
         if ($hits.Count -gt 0) {
             $wifiHit = @($hits | Where-Object { $_.FullName -match '(?i)wifi' })[0]
             if ($wifiHit) { return $wifiHit.FullName }

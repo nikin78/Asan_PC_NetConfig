@@ -243,6 +243,10 @@ $timer.Add_Tick({
         $ui.RestoreCandidate.SelectedIndex = 1
         Set-AsanUiRestoreMatch
         Assert-Gui ($ui.Fields.Name.Text -eq 'C260234D8' -and $ui.RestoreModel.Category -eq 'DISPOSAL') 'Selected HD candidate proposes its own replacement ID'
+        $ui.Fields.Ip.Text = '192.0.2.43'
+        Assert-Gui (-not $ui.Apply.Enabled -and $ui.Apply.Tag.Reason -like '*IPv4*') 'Editing the matched IP blocks applying a stale asset'
+        $ui.Fields.Ip.Text = '192.0.2.42'
+        Assert-Gui $ui.Apply.Enabled 'Restoring the matched IP re-enables apply'
         $ui.Lookup.Text = 'C240123H3_'
         Find-AsanUiRestoreMatch
         Assert-Gui ($ui.Lookup.Text -eq 'C240123H3' -and $ui.RestoreMatch.Text.Contains('_') -and $ui.Fields.WorkType.Items.Count -eq 3) 'Trailing underscore notice and C24 H3 upgrade option'
