@@ -1,0 +1,293 @@
+﻿param([string]$ScreenshotDirectory = '')
+
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$root = Split-Path -Parent $PSScriptRoot
+foreach ($module in '00_config','10_db_engine','20_netclient6','30_network_wifi','40_ipv4_3062','50_workflows','60_gui_winforms','61_gui_actions') {
+    $source = [IO.File]::ReadAllText((Join-Path $root "src\$module.ps1"),[Text.Encoding]::UTF8)
+    . ([scriptblock]::Create($source))
+}
+
+function Assert-Gui {
+    param([bool]$Condition,[string]$Message)
+    if (-not $Condition) { throw $Message }
+    Write-Host "[PASS] $Message"
+}
+
+function Test-GuiLayout {
+    param($Parent)
+    if ($Parent -is [Windows.Forms.DataGridView] -or $Parent -is [Windows.Forms.ComboBox]) { return }
+    $visible = @($Parent.Controls | Where-Object Visible)
+    $bounds = if ($Parent -is [Windows.Forms.TabControl]) { $Parent.DisplayRectangle } else { $Parent.ClientRectangle }
+    $bounds.Inflate(2,2)
+    if ($Parent -is [Windows.Forms.TabControl]) {
+        for ($tab = 0; $tab -lt $Parent.TabCount; $tab++) {
+            $width = [Windows.Forms.TextRenderer]::MeasureText($Parent.TabPages[$tab].Text,$script:AsanGui.FontTabBold).Width
+            if ($width -gt $Parent.GetTabRect($tab).Width) { throw "Tab caption clipped: $($Parent.TabPages[$tab].Text)" }
+        }
+    }
+    for ($i = 0; $i -lt $visible.Count; $i++) {
+        $child = $visible[$i]
+        $identity = "$($child.GetType().Name) $($child.Text)"
+        if ($child.Width -le 0 -or $child.Height -le 0 -or -not $bounds.Contains($child.Bounds)) {
+            throw "$identity at $($child.Bounds) exceeds $($Parent.GetType().Name) $bounds"
+        }
+        if ($child.Text -and ($child -is [Windows.Forms.Button] -or $child -is [Windows.Forms.Label])) {
+            $text = [Windows.Forms.TextRenderer]::MeasureText($child.Text,$child.Font)
+            if ($text.Width + $child.Padding.Horizontal -gt ($child.ClientSize.Width + 3) -or
+                $text.Height + $child.Padding.Vertical -gt ($child.ClientSize.Height + 2)) {
+                throw "$identity needs $text but has $($child.ClientSize)"
+            }
+        }
+        for ($j = $i + 1; $j -lt $visible.Count; $j++) {
+            $overlap = [Drawing.Rectangle]::Intersect($child.Bounds,$visible[$j].Bounds)
+            if ($overlap.Width -gt 1 -and $overlap.Height -gt 1) {
+                throw "$identity overlaps $($visible[$j].GetType().Name) $($visible[$j].Text) at $overlap"
+            }
+        }
+        Test-GuiLayout $child
+    }
+}
+
+function Set-GuiTestFontScale {
+    param($Control,$Fonts)
+    foreach ($pair in $Fonts) {
+        if ($Control.Font.Equals($pair.Old)) { $Control.Font = $pair.New; break }
+    }
+    foreach ($child in $Control.Controls) { Set-GuiTestFontScale $child $Fonts }
+}
+
+function Test-GuiDpiScale {
+    param($Ui, [float]$TargetScale, [float]$PreviousScale)
+    $ratio = $TargetScale / $PreviousScale
+    $ui.Form.Scale([Drawing.SizeF]::new($ratio,$ratio))
+    $fonts = @(foreach ($key in @($ui.Keys | Where-Object { $_ -like 'Font*' })) {
+        $font = $ui[$key]
+        $script:guiTest.OldFonts.Add($font)
+        $ui[$key] = [Drawing.Font]::new($font.FontFamily,[float]($font.SizeInPoints * $ratio),$font.Style)
+        @{ Old = $font; New = $ui[$key] }
+    })
+    Set-GuiTestFontScale $ui.Form $fonts
+    foreach ($grid in $ui.Preview,$ui.DbGrid) { $grid.ColumnHeadersDefaultCellStyle.Font = $ui.FontBold }
+    Set-AsanUiControlScale $TargetScale
+    Update-AsanUiLogLayout
+    foreach ($dimensions in @(@(1040,720),@(960,640))) {
+        $ui.Form.Size = [Drawing.Size]::new([int]($dimensions[0]*$TargetScale),[int]($dimensions[1]*$TargetScale))
+        for ($tab = 0; $tab -lt 4; $tab++) {
+            $ui.Tabs.SelectedIndex = $tab
+            $ui.LogExpanded = $tab -eq 3
+            Update-AsanUiLogLayout
+            $ui.Form.PerformLayout()
+            Test-GuiLayout $ui.Form
+        }
+    }
+    Assert-Gui $true "All tabs fit at both window sizes with simulated $([int]($TargetScale*100))% DPI"
+}
+
+function Save-GuiScreenshot {
+    param($Form,[string]$Name)
+    if (-not $ScreenshotDirectory) { return }
+    $bitmap = [Drawing.Bitmap]::new($Form.Width,$Form.Height)
+    try {
+        $Form.DrawToBitmap($bitmap,[Drawing.Rectangle]::new(0,0,$Form.Width,$Form.Height))
+        $bitmap.Save((Join-Path $ScreenshotDirectory "$Name.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bitmap.Dispose() }
+}
+
+$mock = {
+    function Get-AsanGuiSnapshot {
+        param([switch]$LoadDb)
+        Start-Sleep -Milliseconds 450
+        if (-not $LoadDb -or [Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'STA snapshot dispatch failed.' }
+        Write-Host 'Mock NetClient6 probe finished'
+        $wired = [pscustomobject]@{ Name = 'Ethernet'; Status = 'Disconnected'; ifIndex = 7; InterfaceGuid = [guid]::NewGuid(); InterfaceDescription = 'Intel LAN'; NdisPhysicalMedium = '802.3' }
+        $wifi = [pscustomobject]@{ Name = 'Wi-Fi'; Status = 'Up'; ifIndex = 8; InterfaceGuid = [guid]::NewGuid(); InterfaceDescription = 'Intel Wireless'; NdisPhysicalMedium = 'Native 802.11' }
+        $recordA = [pscustomobject]@{ OldID = 'C240123H3'; NewID = 'C260123D8'; DB_IP = '192.0.2.42'; Dept = '시설팀'; Location = '본관 2층'; WorkType = '교체'; Shift = '주간'; ReissuedFlag = $true }
+        $recordB = [pscustomobject]@{ OldID = 'C140123HD'; NewID = 'C260234D8'; DB_IP = '192.0.2.42'; Dept = '유지보수실'; Location = '별관 1층'; WorkType = '교체'; Shift = '야간'; ReissuedFlag = $false }
+        $recordList = [Collections.Generic.List[object]]::new()
+        $recordList.Add($recordA)
+        $recordList.Add($recordB)
+        [pscustomobject]@{
+            Info = [pscustomobject]@{
+                ComputerName = 'C240123H3'; PendingName = 'C260123D8'; Workgroup = 'WORKGROUP'
+                ConnectionType = 'WIRED'; IsCableUnplugged = $true; IsDHCP = $true
+                IPAddress = '192.0.2.42'; Gateway = '192.0.2.1'; ActualSubnetMask = $FixedSubnetMask; AdapterName = 'Ethernet'; WifiSSID = ''
+            }
+            Devices = @($wired,$wifi); Wired = $wired; Wifi = $wifi; WifiStatus = [pscustomobject]@{ Connected = $true; SSID = 'ASAN' }
+            NetClient = [pscustomobject]@{ NetClientAssetId='C240123H3'; NetClientEmpId='12345'; NetClientDetailLoc='본관 2층' }
+            Locations = @([pscustomobject]@{ Label = '바탕화면'; Path = 'C:\Test' })
+            Backups = @()
+            Db = [pscustomobject]@{
+                Records = @($recordA,$recordB); ByOldId = @{ C240123H3=$recordA; C140123HD=$recordB }; ByIp = @{ '192.0.2.42'=$recordList }
+                Status = '내장 DB 연결됨 (RAM / 총 9,846대 / 교체매칭 5082건)'
+            }
+        }
+    }
+
+    function Get-AsanGuiLinkGate {
+        param($Job, [switch]$PrepareWifi, [switch]$Reconnect, [switch]$WaitForWifi, [string]$Installer)
+        if ($PrepareWifi -or $Reconnect -or $WaitForWifi -or $Installer) { throw 'Wired restore entered Wi-Fi setup.' }
+        if ($Job.Name -ne 'C260123D8' -or $Job.Gateway -ne '192.0.2.1' -or $Job.Type -ne 'WIRED') { throw 'Incorrect restore job.' }
+        [pscustomobject]@{ Status='Ready' }
+    }
+
+    function Invoke-AsanGuiIPv4 {
+        param($Job, [switch]$AllowDisconnected)
+        if ($AllowDisconnected) { throw 'Unexpected disconnected apply.' }
+        [pscustomobject]@{
+            Status='Active'; Passed=$false
+            Report=[pscustomobject]@{ IPAddress=$Job.IP; MacAddress='00-11-22-33-44-55'; OldName=$Job.OldName; NewName=$Job.Name }
+        }
+    }
+
+    function Invoke-AsanGuiActivation {
+        param($Job,[switch]$Reset)
+        if (-not $Reset -or $Job.Index -ne 7) { throw 'Revalidation did not target the same wired adapter.' }
+        [pscustomobject]@{ Passed=$true }
+    }
+
+    function Set-AsanComputerIdentity {
+        param([string]$TargetWorkgroup,[string]$TargetName,[switch]$Detailed)
+        if (-not $Detailed -or $TargetWorkgroup -ne 'WORKGROUP' -or $TargetName -ne 'C260123D8') { throw 'Identity destination mismatch.' }
+        [pscustomobject]@{ NeedReboot=$true; ManualRequired=$false }
+    }
+}
+
+# Record worker errors instead of waiting for a user to dismiss a message box.
+function Show-AsanUiError {
+    param($Failure)
+    $script:guiTest.Error = $Failure
+}
+
+function Confirm-AsanUi {
+    param([string]$Title,[string]$Message)
+    if ($Title -eq '설정 적용 확인' -and $Message -match '192\.0\.2\.42') { return $true }
+    if ($Title -eq '재부팅 확인') { $script:guiTest.RebootPrompt = $true; return $false }
+    throw "Unexpected confirmation: $Title"
+}
+
+Initialize-AsanWinForms
+if ($ScreenshotDirectory) {
+    $ScreenshotDirectory = [IO.Path]::GetFullPath($ScreenshotDirectory)
+    $workspacePrefix = $root.TrimEnd('\') + '\'
+    if (-not $ScreenshotDirectory.StartsWith($workspacePrefix,[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Screenshots must be saved within the workspace.'
+    }
+    [void][IO.Directory]::CreateDirectory($ScreenshotDirectory)
+}
+
+$script:guiTest = @{
+    Error = $null; Closed = $false; Ticks = 0; Finished = $false; Deadline = (Get-Date).AddSeconds(25)
+    OldFonts = [Collections.Generic.List[Drawing.Font]]::new()
+}
+$form = New-AsanGuiForm
+$timer = [Windows.Forms.Timer]::new()
+$timer.Interval = 45
+$form.Add_Shown({
+    param($src, $ev)
+    try { Start-AsanUiRefresh } catch { $script:guiTest.Error = $_ }
+    $timer.Start()
+})
+$form.Add_FormClosed({ param($src, $ev) $script:guiTest.Closed = $true })
+$timer.Add_Tick({
+    param($src, $ev)
+    $ui = $script:AsanGui
+    try {
+        if ($script:guiTest.Error) { throw $script:guiTest.Error }
+        if ((Get-Date) -gt $script:guiTest.Deadline) { throw 'GUI test timed out.' }
+        if ($ui.Active) { $script:guiTest.Ticks++; return }
+        if (-not $ui.Info) { return }
+        if ($script:guiTest.Restore) {
+            $modal = @([Windows.Forms.Application]::OpenForms | Where-Object { $_.Owner -eq $ui.Form })[0]
+            if ($modal -and $modal.Text -match '3062') {
+                Test-GuiLayout $modal
+                Save-GuiScreenshot $modal '3062-report'
+                $card = $modal.Controls[0]
+                $copy = $card.GetControlFromPosition(0,3).Controls[0]
+                Assert-Gui ($copy.Tag.Copy -match '192\.0\.2\.42' -and $copy.Tag.Copy -match '00-11-22-33-44-55') '3062 report exposes IP and MAC for one-click copy'
+                $retry = @($card.GetControlFromPosition(0,2).Controls | Where-Object DialogResult -eq Retry)[0]
+                $retry.PerformClick()
+                return
+            }
+            if ($modal -and $modal.Text -match '넷클라') {
+                Test-GuiLayout $modal
+                Save-GuiScreenshot $modal 'netclient6-registration'
+                $card = $modal.Controls[0]
+                Assert-Gui ($card.GetControlFromPosition(1,1).Text -eq 'C260123D8' -and
+                    $card.GetControlFromPosition(1,2).Text -eq '12345' -and
+                    $card.GetControlFromPosition(1,3).Text -eq '본관 2층') 'Registration dialog shows the restored ID, employee number and location'
+                $modal.CancelButton.PerformClick()
+                return
+            }
+            if (-not $script:guiTest.RebootPrompt) { return }
+            Assert-Gui (-not $ui.RebootRequested) 'Mock restoration reached reboot confirmation and declined'
+            $src.Stop()
+            $actualScale = $ui.LayoutScale
+            if ($actualScale -eq 1) {
+                Test-GuiDpiScale $ui 1.25 1
+                Test-GuiDpiScale $ui 1.5 1.25
+            } else { Assert-Gui $true "Both window sizes laid out at native $([int]($actualScale*100))% DPI" }
+            $script:guiTest.Finished = $true
+            $ui.Form.Close()
+            return
+        }
+        $src.Stop()
+        Assert-Gui ($script:guiTest.Ticks -gt 1 -and $ui.Log.Text.Contains('Mock NetClient6 probe finished')) 'Worker runs on STA and the UI timer keeps ticking'
+        Assert-Gui ($ui.Tabs.TabPages.Count -eq 4 -and $ui.Preview.Rows.Count -eq 21) 'Four tabs and NetClient6 preview populated'
+        Assert-Gui ($ui.Model.Text -like 'H3*재활용' -and $ui.Warning.Visible -and $ui.Dhcp.Text -like 'DHCP*') 'Model, disconnected LAN and DHCP badges render'
+        $ui.Tabs.SelectedIndex = 1
+        $ui.Lookup.Text = '192.0.2.42'
+        Find-AsanUiRestoreMatch
+        Assert-Gui ($ui.RestoreCandidate.Items.Count -eq 3 -and $ui.RestoreCandidate.SelectedIndex -eq -1 -and -not $ui.Apply.Enabled -and $ui.Apply.Tag.Reason) 'Duplicate IP requires an explicit selection and has a disabled reason'
+        Save-GuiScreenshot $ui.Form 'duplicate-ip-disabled'
+        $ui.RestoreCandidate.SelectedIndex = 1
+        Set-AsanUiRestoreMatch
+        Assert-Gui ($ui.Fields.Name.Text -eq 'C260234D8' -and $ui.RestoreModel.Category -eq 'DISPOSAL') 'Selected HD candidate proposes its own replacement ID'
+        $ui.Lookup.Text = 'C240123H3_'
+        Find-AsanUiRestoreMatch
+        Assert-Gui ($ui.Lookup.Text -eq 'C240123H3' -and $ui.RestoreMatch.Text.Contains('_') -and $ui.Fields.WorkType.Items.Count -eq 3) 'Trailing underscore notice and C24 H3 upgrade option'
+        $ui.Search.Text = '260234'
+        $ui.FilterTimer.Stop()
+        Update-AsanUiSearch
+        Assert-Gui ($ui.DbGrid.RowCount -eq 1 -and $ui.DbGrid.Rows[0].Cells[0].Value -eq 'C140123HD') 'DB filter displays the matching asset'
+
+        foreach ($dimensions in @(@(1040,720),@(960,640))) {
+            $dpi = [float]($ui.Form.CurrentAutoScaleDimensions.Width / 96)
+            $ui.Form.Size = [Drawing.Size]::new([int]($dimensions[0]*$dpi),[int]($dimensions[1]*$dpi))
+            for ($tab = 0; $tab -lt 4; $tab++) {
+                $ui.Tabs.SelectedIndex = $tab
+                $ui.LogExpanded = $tab -eq 3
+                Update-AsanUiLogLayout
+                $ui.Form.PerformLayout()
+                $ui.Form.Refresh()
+                Test-GuiLayout $ui.Form
+                Save-GuiScreenshot $ui.Form "$($dimensions -join 'x')-tab$($tab+1)"
+            }
+            $ui.Tabs.SelectedIndex = 1
+            $ui.LogExpanded = $true
+            Update-AsanUiLogLayout
+            $ui.Form.PerformLayout()
+            Test-GuiLayout $ui.Form
+            Assert-Gui $true "All tabs and expanded log fit at $($dimensions -join 'x')"
+        }
+        $ui.LogExpanded = $false
+        Update-AsanUiLogLayout
+        $script:guiTest.Restore = $true
+        $ui.Apply.PerformClick()
+        $src.Start()
+    } catch {
+        $script:guiTest.Error = $_
+        foreach ($modal in @([Windows.Forms.Application]::OpenForms | Where-Object { $_.Owner -eq $ui.Form })) { $modal.Close() }
+        if (-not $ui.Active) { $src.Stop(); $ui.Form.Close() }
+    }
+})
+try {
+    $script:AsanGui.Worker = New-AsanGuiWorker $mock.Ast.EndBlock.Statements
+    [void]$form.ShowDialog()
+    if ($script:guiTest.Error) { throw $script:guiTest.Error }
+    Assert-Gui ($script:guiTest.Finished -and $script:guiTest.Closed) 'ShowDialog returns after normal FormClosed'
+} finally {
+    $timer.Dispose()
+    Close-AsanGuiResources
+    foreach ($font in $script:guiTest.OldFonts) { $font.Dispose() }
+}

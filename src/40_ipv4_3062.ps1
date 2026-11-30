@@ -2,7 +2,7 @@
 # IPv4 4중 강화 적용 엔진 (Numeric InterfaceIndex + NIC 리셋 + 2중 실시간 검증)
 # ============================================================================
 
-function Set-WiredAdapterEnabled {
+function Set-AsanAdapterEnabled {
     param($Nic, [bool]$Enabled)
     if (-not $Nic.DotNetAdapter) {
         try {
@@ -28,11 +28,11 @@ function Reset-WiredAdapter {
 
     Write-Host "  유선 어댑터 [$($Nic.Name)] 재시작 중..." -ForegroundColor Yellow
     try {
-        Set-WiredAdapterEnabled -Nic $Nic -Enabled $false
+        Set-AsanAdapterEnabled -Nic $Nic -Enabled $false
         try {
             Start-Sleep -Milliseconds 1500
         } finally {
-            Set-WiredAdapterEnabled -Nic $Nic -Enabled $true
+            Set-AsanAdapterEnabled -Nic $Nic -Enabled $true
         }
         return $true
     } catch {
@@ -67,7 +67,7 @@ function Test-AsanActivationPing {
     return $allPassed
 }
 
-function Show-Asan3062Card {
+function Get-Asan3062Report {
     param($Nic, [string]$IpAddress, [string]$OldName, [string]$NewName)
     $mac = [string]$Nic.PermanentAddress
     if (-not $mac -or $mac -match '^([0:\-])+$') { $mac = [string]$Nic.MacAddress }
@@ -75,11 +75,18 @@ function Show-Asan3062Card {
     if (-not $OldName) { $OldName = '확인 필요' }
     if (-not $NewName) { $NewName = '확인 필요' }
 
+    [pscustomobject]@{ IPAddress = $IpAddress; MacAddress = $mac; OldName = $OldName; NewName = $NewName }
+}
+
+function Show-Asan3062Card {
+    param($Nic, [string]$IpAddress, [string]$OldName, [string]$NewName)
+    $report = Get-Asan3062Report -Nic $Nic -IpAddress $IpAddress -OldName $OldName -NewName $NewName
+
     Write-Host ''
     Write-Host "  ======================= [내선 $SupportExt 보고 카드] =======================" -ForegroundColor White -BackgroundColor DarkRed
     Write-Host "   적용 IP         $IpAddress" -ForegroundColor Yellow
-    Write-Host "   물리 MAC 주소   $mac" -ForegroundColor Yellow
-    Write-Host "   구→신 관리번호  $OldName → $NewName" -ForegroundColor Yellow
+    Write-Host "   물리 MAC 주소   $($report.MacAddress)" -ForegroundColor Yellow
+    Write-Host "   구→신 관리번호  $($report.OldName) → $($report.NewName)" -ForegroundColor Yellow
     Write-Host "   유지보수실(내선 $SupportExt)에 전화해 망분리 작업 MAC 등록 또는 IP 차단 해제를 요청하세요." -ForegroundColor White
 }
 
@@ -102,11 +109,13 @@ function Apply-And-Verify-IPv4 {
         $Nic,
         [string]$TargetIp,
         [string]$TargetGw,
-        [bool]$IsWifi = $false
+        [bool]$IsWifi = $false,
+        [switch]$Detailed
     )
 
     if (-not $Nic) {
         Write-Host '  [오류] 적용할 네트워크 어댑터를 찾을 수 없습니다.' -ForegroundColor Red
+        if ($Detailed) { return [pscustomobject]@{ Status = 'Failed' } }
         return $false
     }
 
@@ -114,6 +123,7 @@ function Apply-And-Verify-IPv4 {
     $nicName = [string]$Nic.Name
     if ($ifIdx -le 0 -or -not (Test-ValidIPv4 -Ip $TargetIp) -or -not (Test-ValidIPv4 -Ip $TargetGw)) {
         Write-Warning '어댑터 인덱스, IPv4 주소 또는 게이트웨이가 올바르지 않습니다.'
+        if ($Detailed) { return [pscustomobject]@{ Status = 'Failed' } }
         return $false
     }
 
@@ -252,5 +262,10 @@ function Apply-And-Verify-IPv4 {
     }
     Write-Host '  ======================================================================' -ForegroundColor Cyan
 
-    return (-not $ipConflict -and $regOk -and ($actOk -or ((-not $IsWifi) -and $nicNow.Status -eq 'Disconnected')))
+    $status = if ($ipConflict) { 'Duplicate' }
+        elseif ($regOk -and $actOk) { 'Active' }
+        elseif ($regOk -and -not $IsWifi -and $nicNow.Status -eq 'Disconnected') { 'PersistentOnly' }
+        else { 'Failed' }
+    if ($Detailed) { return [pscustomobject]@{ Status = $status } }
+    return ($status -in 'Active', 'PersistentOnly')
 }

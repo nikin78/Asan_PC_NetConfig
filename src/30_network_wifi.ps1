@@ -248,6 +248,27 @@ function Find-AsanWifiSetupExe {
     return $null
 }
 
+function Initialize-AsanWifiAdapter {
+    param($WifiNic)
+    try { Start-Service -Name 'WlanSvc' -ErrorAction SilentlyContinue } catch {}
+    if ($WifiNic.Status -eq 'Disabled') {
+        Write-Host "무선 어댑터 $($WifiNic.Name) 활성화 중"
+        try {
+            Set-AsanAdapterEnabled -Nic $WifiNic -Enabled $true
+            Start-Sleep -Seconds 2
+            return (Get-AsanNetAdapter -InterfaceIndex $WifiNic.ifIndex)
+        } catch {
+            Write-Warning $_.Exception.Message
+        }
+    }
+    return $WifiNic
+}
+
+function Connect-AsanWifiProfile {
+    param([string]$AdapterName)
+    [void](Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments "wlan connect name=`"$TargetWifiSSID`" ssid=`"$TargetWifiSSID`" interface=`"$AdapterName`"")
+}
+
 function Invoke-AsanWifiPreparation {
     param($WifiNic)
 
@@ -263,16 +284,7 @@ function Invoke-AsanWifiPreparation {
     Write-Host '   3) [ASAN] 정상 연결 확인 완료 후 자동으로 고정 IPv4/DNS 복원 진행' -ForegroundColor Yellow
     Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
 
-    try { Start-Service -Name 'WlanSvc' -ErrorAction SilentlyContinue } catch {}
-
-    if ($WifiNic -and $WifiNic.Status -eq 'Disabled') {
-        Write-Host "  -> 비활성화된 무선 어댑터 [$($WifiNic.Name)] 를 활성화하는 중..." -ForegroundColor Yellow
-        try {
-            Enable-NetAdapter -InterfaceIndex $WifiNic.ifIndex -Confirm:$false -ErrorAction Stop
-            Start-Sleep -Seconds 2
-            $WifiNic = Get-AsanNetAdapter -InterfaceIndex $WifiNic.ifIndex
-        } catch {}
-    }
+    $WifiNic = Initialize-AsanWifiAdapter -WifiNic $WifiNic
 
     $preWifi = Get-WifiConnectionInfo -Nic $WifiNic
     if ($preWifi.Connected -and ($preWifi.SSID -ieq $TargetWifiSSID)) {
@@ -313,7 +325,7 @@ function Invoke-AsanWifiPreparation {
 
     $profRes = Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments 'wlan show profiles'
     if ($profRes.RawText -match '(?m):\s*ASAN\s*$') {
-        [void](Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments "wlan connect name=`"$TargetWifiSSID`" ssid=`"$TargetWifiSSID`" interface=`"$nicName`"")
+        Connect-AsanWifiProfile -AdapterName $nicName
     }
     try { Start-Process 'ms-availablenetworks:' -ErrorAction SilentlyContinue } catch {}
 
@@ -356,7 +368,7 @@ function Invoke-AsanWifiPreparation {
         } elseif ($wAct -ieq 'W') {
             try { Start-Process 'ms-availablenetworks:' -ErrorAction SilentlyContinue } catch {}
         } elseif ($wAct -ieq 'A') {
-            [void](Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments "wlan connect name=`"$TargetWifiSSID`" ssid=`"$TargetWifiSSID`" interface=`"$nicName`"")
+            Connect-AsanWifiProfile -AdapterName $nicName
         } elseif ($wAct -ieq 'S') {
             if ($setupExe -and (Test-Path -LiteralPath $setupExe)) {
                 Start-Process -FilePath $setupExe -Wait -ErrorAction SilentlyContinue

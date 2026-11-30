@@ -36,7 +36,10 @@ $moduleOrder = @(
     '20_netclient6.ps1',
     '30_network_wifi.ps1',
     '40_ipv4_3062.ps1',
-    '50_workflows.ps1'
+    '50_workflows.ps1',
+    '60_gui_winforms.ps1',
+    '61_gui_actions.ps1',
+    '70_entry.ps1'
 )
 
 function Normalize-CrLf {

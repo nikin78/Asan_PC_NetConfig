@@ -21,6 +21,9 @@ cd /d "%STAGE_DIR%" >nul 2>&1
 if /i "%~1"=="__INLINE__" goto STAGED_ENTRY
 if /i "%~1"=="__ELEVATED__" goto STAGED_ENTRY
 
+set "ASAN_APP_ARGS="
+if /i "%~1"=="--cli" set "ASAN_APP_ARGS=--cli"
+
 echo [Asan_PC_NetConfig v6.0.0 Startup] %DATE% %TIME% > "%STARTLOG%"
 echo Original: "%ORIGINAL_SELF%" >> "%STARTLOG%"
 echo StageDir: "%STAGE_DIR%" >> "%STARTLOG%"
@@ -37,12 +40,12 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$ErrorAction
 fltmc >nul 2>&1
 if not errorlevel 1 (
     echo Already elevated. Running inline. >> "%STARTLOG%"
-    call "%STAGED_SELF%" __INLINE__
-    exit /b %ERRORLEVEL%
+    call "%STAGED_SELF%" __INLINE__ %ASAN_APP_ARGS%
+    exit /b
 )
 
 echo [INFO] Requesting Administrator privileges (UAC)...
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { $q=[char]34; $arg='/d /k call ' + $q + $env:STAGED_SELF + $q + ' __ELEVATED__'; [void](Start-Process -FilePath $env:ComSpec -Verb RunAs -ArgumentList $arg); exit 0 } catch { Write-Host ('[ERROR] ' + $_.Exception.Message); exit 1 }"
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { $q=[char]34; $arg='/d /k call ' + $q + $env:STAGED_SELF + $q + ' __ELEVATED__ ' + $env:ASAN_APP_ARGS; [void](Start-Process -FilePath $env:ComSpec -Verb RunAs -ArgumentList $arg); exit 0 } catch { Write-Host ('[ERROR] ' + $_.Exception.Message); exit 1 }"
 if errorlevel 1 (
     echo [ERROR] UAC elevation failed or cancelled.
     type "%STARTLOG%"
@@ -54,6 +57,8 @@ exit /b 0
 :STAGED_ENTRY
 if /i not "%~f0"=="%STAGED_SELF%" exit /b 1
 set "RUN_MODE=%~1"
+set "ASAN_APP_ARGS="
+if /i "%~2"=="--cli" set "ASAN_APP_ARGS=--cli"
 set "SELF=%~f0"
 set "ASAN_SELF_PATH=%~f0"
 set "ASAN_STAGE_DIR=%~dp0"
@@ -74,11 +79,17 @@ if errorlevel 1 (
     exit /b 1
 )
 
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%PSTEMP%"
+powershell.exe -NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File "%PSTEMP%" %ASAN_APP_ARGS%
 set "RC=%ERRORLEVEL%"
 echo PowerShell exit code: %RC% >> "%STARTLOG%"
 
 if exist "%PSTEMP%" del /q "%PSTEMP%" >nul 2>&1
+
+set "ASAN_REBOOT="
+if "%RC%"=="10" (
+    set "ASAN_REBOOT=1"
+    set "RC=0"
+)
 
 if not "%RC%"=="0" (
     echo.
@@ -90,7 +101,7 @@ if not "%RC%"=="0" (
 )
 
 cd /d "%TEMP%" >nul 2>&1
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$d=($env:ASAN_STAGE_DIR).TrimEnd('\'); if($d -and (Test-Path -LiteralPath $d)){ $db=Join-Path $d ('Asan_AssetDB'+'.csv'); if(Test-Path -LiteralPath $db){ Remove-Item -LiteralPath $db -Force -ErrorAction SilentlyContinue }; foreach($fn in @('orig_dir.txt','orig_self.txt','startup.log')){ $fp=Join-Path $d $fn; if(Test-Path -LiteralPath $fp){ Remove-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue } }; $sq=[char]39; $dEsc=$d.Replace($sq, ($sq+$sq)); $cmd='Start-Sleep -Seconds 2; Remove-Item -LiteralPath '+$sq+$dEsc+$sq+' -Recurse -Force -ErrorAction SilentlyContinue'; Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd) }" >nul 2>&1
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "if([IO.Path]::GetFullPath($env:ASAN_STAGE_DIR).TrimEnd('\') -ne 'C:\Users\Public\AsanNetCfg'){exit 1}; $cmd='Start-Sleep -Seconds 2; $d=''C:\Users\Public\AsanNetCfg''; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Stop; if($env:ASAN_REBOOT -eq ''1''){shutdown.exe /r /t 0}'; Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd)" >nul 2>&1
 
 if /i "%RUN_MODE%"=="__ELEVATED__" exit 0
 exit /b 0

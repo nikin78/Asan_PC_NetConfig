@@ -54,6 +54,34 @@ foreach ($parts in @(@('##__POWERSHELL_', 'PAYLOAD__'), @('##__EMBEDDED_', 'ASSE
     $splitMarker = "'" + $parts[0] + "'+'" + $parts[1] + "'"
     Assert-Equal ($launcher.Contains($splitMarker) -and -not $launcher.Contains(($parts -join ''))) $true "Launcher splits $($parts[1]) marker"
 }
+Assert-Equal ($launcher.Contains('__INLINE__ %ASAN_APP_ARGS%') -and $launcher.Contains("' __ELEVATED__ ' + " + '$env:ASAN_APP_ARGS') -and
+    $launcher.Contains('-File "%PSTEMP%" %ASAN_APP_ARGS%')) $true 'Launcher forwards --cli through both elevation branches'
+
+& {
+    $script:entryCalls = [Collections.Generic.List[string]]::new()
+    $stubs = {
+        function Start-AsanWinForms {
+            param($Definitions)
+            if ('Start-AsanConsole' -notin $Definitions.Name) { throw 'GUI definitions missing from the payload AST.' }
+            $script:entryCalls.Add('GUI')
+            if ($script:simulateGuiFailure) { throw 'Simulated startup failure.' }
+            $false
+        }
+        function Start-AsanConsole { $script:entryCalls.Add('CLI') }
+    }
+    $entryText = [IO.File]::ReadAllText((Join-Path $root 'src\70_entry.ps1'), [Text.Encoding]::UTF8)
+    $entryPoint = [scriptblock]::Create($stubs.ToString() + [Environment]::NewLine + $entryText)
+    $script:simulateGuiFailure = $false
+    & $entryPoint
+    Assert-Equal ($script:entryCalls -join ',') 'GUI' 'Payload starts the GUI by default'
+    $script:entryCalls.Clear()
+    & $entryPoint --cli
+    Assert-Equal ($script:entryCalls -join ',') 'CLI' 'Payload honors --cli before GUI initialization'
+    $script:entryCalls.Clear()
+    $script:simulateGuiFailure = $true
+    & $entryPoint
+    Assert-Equal ($script:entryCalls -join ',') 'GUI,CLI' 'GUI initialization failure falls back to the console'
+}
 
 Initialize-Nc6Win32Probe
 Assert-Equal ([bool]('Nc6Win32Probe' -as [type])) $true 'NetClient6 probe compiles with C# 5.0'
@@ -420,5 +448,8 @@ $script:steps.Clear()
 $script:steps.Add('Enable')
 Assert-Equal (Invoke-AsanActivationCheck -Nic $testNic -IpAddress $testIp -Gateway $testGw) $true 'Successful activation continues immediately'
 Assert-Equal ($script:steps -join ',') "Enable,$pings" 'Successful pings skip card and reset'
+
+& (Join-Path $PSScriptRoot 'test_winforms.ps1')
+Assert-Equal $? $true 'WinForms smoke suite passed'
 
 Write-Host "[PASS TOTAL] $script:passed"

@@ -34,6 +34,44 @@ function Get-PreferredOldAssetName {
 # ============================================================================
 # [1] 백업 실행 (유선/무선, Wi-Fi SSID, DHCP 여부, 실제 서브넷 자동 감지 및 로컬 저장)
 # ============================================================================
+function Save-AsanNetworkBackup {
+    param($cur, $nc6, [string]$SaveDir)
+
+    $backupObj = [pscustomobject]@{
+        SavedAt          = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        ComputerName     = $cur.ComputerName
+        Workgroup        = $cur.Workgroup
+        ConnectionType   = $cur.ConnectionType
+        WifiSSID         = $cur.WifiSSID
+        IsDHCP           = $cur.IsDHCP
+        IPAddress        = $cur.IPAddress
+        SubnetMask       = $FixedSubnetMask
+        ActualSubnetMask = $cur.ActualSubnetMask
+        Gateway          = $cur.Gateway
+        DnsPrimary       = $FixedDnsPrimary
+        DnsSecondary     = $FixedDnsSecond
+        OldAdapter       = $cur.AdapterName
+        OldMac           = $cur.MacAddress
+        NetClientAssetId   = $nc6.NetClientAssetId
+        NetClientEmpId     = $nc6.NetClientEmpId
+        NetClientUserName  = $nc6.NetClientUserName
+        NetClientDept      = if ($nc6.NetClientDept) { $nc6.NetClientDept } else { $nc6.NetClientUserDept }
+        NetClientLocation  = $nc6.NetClientLocation
+        NetClientDetailLoc = $nc6.NetClientDetailLoc
+        NetClientEquipId   = $nc6.NetClientEquipId
+    }
+
+    $jsonText  = $backupObj | ConvertTo-Json -Depth 4
+    $namedFile = Join-Path $saveDir "AsanNetBackup_$($cur.ComputerName)($($cur.IPAddress)).json"
+    if (-not (Test-FixedAssetDbPath -Path $namedFile)) {
+        throw '백업을 저장하려면 고정 로컬 디스크 경로를 선택하세요.'
+    }
+    $utf8Bom   = New-Object System.Text.UTF8Encoding -ArgumentList $true
+    [IO.File]::WriteAllText($namedFile, $jsonText, $utf8Bom)
+
+    return $namedFile
+}
+
 function Invoke-NetConfigBackup {
     $cur     = Get-CurrentSystemNetInfo
 
@@ -102,38 +140,12 @@ function Invoke-NetConfigBackup {
     if ($locChoice -eq '2') { $saveDir = 'C:\' }
     elseif ($locChoice -eq '3' -and $hasDriveD) { $saveDir = 'D:\' }
 
-    $backupObj = [pscustomobject]@{
-        SavedAt          = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-        ComputerName     = $cur.ComputerName
-        Workgroup        = $cur.Workgroup
-        ConnectionType   = $cur.ConnectionType
-        WifiSSID         = $cur.WifiSSID
-        IsDHCP           = $cur.IsDHCP
-        IPAddress        = $cur.IPAddress
-        SubnetMask       = $FixedSubnetMask
-        ActualSubnetMask = $cur.ActualSubnetMask
-        Gateway          = $cur.Gateway
-        DnsPrimary       = $FixedDnsPrimary
-        DnsSecondary     = $FixedDnsSecond
-        OldAdapter       = $cur.AdapterName
-        OldMac           = $cur.MacAddress
-        NetClientAssetId   = $nc6.NetClientAssetId
-        NetClientEmpId     = $nc6.NetClientEmpId
-        NetClientUserName  = $nc6.NetClientUserName
-        NetClientDept      = if ($nc6.NetClientDept) { $nc6.NetClientDept } else { $nc6.NetClientUserDept }
-        NetClientLocation  = $nc6.NetClientLocation
-        NetClientDetailLoc = $nc6.NetClientDetailLoc
-        NetClientEquipId   = $nc6.NetClientEquipId
-    }
-
-    $jsonText  = $backupObj | ConvertTo-Json -Depth 4
-    $namedFile = Join-Path $saveDir "AsanNetBackup_$($cur.ComputerName)($($cur.IPAddress)).json"
-    if (-not (Test-FixedAssetDbPath -Path $namedFile)) {
-        Write-Warning '백업을 저장하려면 고정 로컬 디스크 경로를 선택하세요.'
+    try {
+        $namedFile = Save-AsanNetworkBackup -cur $cur -nc6 $nc6 -SaveDir $saveDir
+    } catch {
+        Write-Warning $_.Exception.Message
         return
     }
-    $utf8Bom   = New-Object System.Text.UTF8Encoding -ArgumentList $true
-    [IO.File]::WriteAllText($namedFile, $jsonText, $utf8Bom)
 
     Write-Host ''
     Write-Host '==========================================================================' -ForegroundColor Green
@@ -147,7 +159,7 @@ function Invoke-NetConfigBackup {
 # ============================================================================
 # [2] & [3] 복원 및 수정 실행 (DB 매칭 + OldID 승계 + 유/무선 게이트 + 예약 검증)
 # ============================================================================
-function Select-BackupJsonFile {
+function Get-AsanBackupJsonFiles {
     $candidates = New-Object System.Collections.Generic.List[IO.FileInfo]
     $searchDirs = @(
         [Environment]::GetFolderPath('Desktop'),
@@ -158,6 +170,7 @@ function Select-BackupJsonFile {
     ) | Select-Object -Unique
 
     foreach ($d in $searchDirs) {
+        if (-not (Test-FixedAssetDbPath -Path $d)) { continue }
         if (Test-Path -LiteralPath $d) {
             foreach ($f in @(Get-ChildItem -LiteralPath $d -Filter 'AsanNetBackup_*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)) {
                 if (-not ($candidates | Where-Object { $_.FullName -ieq $f.FullName })) {
@@ -166,6 +179,12 @@ function Select-BackupJsonFile {
             }
         }
     }
+
+    $candidates.ToArray()
+}
+
+function Select-BackupJsonFile {
+    $candidates = @(Get-AsanBackupJsonFiles)
 
     if ($candidates.Count -eq 0) {
         Write-Host ''
@@ -240,7 +259,7 @@ function Invoke-DashboardWiredReset {
 }
 
 function Set-AsanComputerIdentity {
-    param([string]$TargetWorkgroup, [string]$TargetName)
+    param([string]$TargetWorkgroup, [string]$TargetName, [switch]$Detailed)
 
     $needReboot = $false
     $manualRequired = $false
@@ -248,7 +267,8 @@ function Set-AsanComputerIdentity {
     Write-Host "  [2/3] 작업 그룹 [$TargetWorkgroup] 설정 확인 중..." -ForegroundColor Yellow
     try {
         if ((Get-AsanWorkgroup) -ine $TargetWorkgroup) {
-            Add-Computer -WorkgroupName $TargetWorkgroup -ErrorAction Stop | Out-Null
+            $change = Add-Computer -WorkgroupName $TargetWorkgroup -PassThru -ErrorAction Stop
+            if ($Detailed -and -not $change.HasSucceeded) { throw 'Windows에서 작업그룹 변경을 확인하지 못했습니다.' }
             $needReboot = $true
             Write-Host "        -> 작업 그룹 [$TargetWorkgroup] 변경을 요청했습니다." -ForegroundColor Green
         } else {
@@ -269,6 +289,10 @@ function Set-AsanComputerIdentity {
     } catch {
         Write-Warning "컴퓨터 이름 변경 실패: $($_.Exception.Message)"
         $manualRequired = $true
+    }
+
+    if ($Detailed) {
+        return [pscustomobject]@{ NeedReboot = $needReboot; ManualRequired = $manualRequired }
     }
 
     if ($manualRequired) {
@@ -680,8 +704,8 @@ function Invoke-NetConfigRestore {
         Write-Host '  * 컴퓨터 이름 및 작업 그룹을 최종 반영하려면 재부팅이 필요합니다.' -ForegroundColor Yellow
         $rbAns = ([string](Read-Host '  지금 바로 PC를 재부팅하시겠습니까? (Y=즉시 재부팅 / N=나중에 재부팅)')).Trim()
         if ($rbAns -ieq 'Y') {
-            Restart-Computer -Force
-            exit 0
+            $script:AsanRebootRequested = $true
+            return
         }
     } else {
         [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
@@ -832,7 +856,7 @@ function Show-DbQuickLookup {
 # ============================================================================
 # 메인 대시보드 루프
 # ============================================================================
-try {
+function Start-AsanConsole {
     Write-Host '  관리번호 DB 및 시스템 정보 로드 중...' -ForegroundColor Gray
     Load-AsanAssetDB
 
@@ -903,24 +927,6 @@ try {
             '^[nN]$' { Start-Process 'ncpa.cpl' }
             '^[qQ]$' { exit 0 }
         }
-    }
-}
-catch {
-    Write-Host ''
-    Write-Host '==========================================================================' -ForegroundColor Red
-    Write-Host "  [오류 발생] $($_.Exception.Message)" -ForegroundColor Red
-    if ($_.InvocationInfo) {
-        Write-Host "  위치: Line $($_.InvocationInfo.ScriptLineNumber) -> $($_.InvocationInfo.Line.Trim())" -ForegroundColor Yellow
-    }
-    Write-Host '==========================================================================' -ForegroundColor Red
-    [void](([string](Read-Host '  Enter를 누르면 종료됩니다')).Trim())
-    exit 1
-}
-finally {
-    if ($StageDir) {
-        $stagedCsv = Join-Path $StageDir 'Asan_AssetDB.csv'
-        if (Test-Path -LiteralPath $stagedCsv) {
-            Remove-Item -LiteralPath $stagedCsv -Force -ErrorAction SilentlyContinue
-        }
+        if ($script:AsanRebootRequested) { return }
     }
 }
