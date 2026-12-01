@@ -82,7 +82,7 @@ function Test-AsanActivationPing {
     return $allPassed
 }
 
-function Get-Asan3062Report {
+function Get-AsanActivationReport {
     param($Nic, [string]$IpAddress, [string]$OldName, [string]$NewName)
     $mac = [string]$Nic.PermanentAddress
     if (-not $mac -or $mac -match '^([0:\-])+$') { $mac = [string]$Nic.MacAddress }
@@ -93,9 +93,9 @@ function Get-Asan3062Report {
     [pscustomobject]@{ IPAddress = $IpAddress; MacAddress = $mac; OldName = $OldName; NewName = $NewName }
 }
 
-function Show-Asan3062Card {
+function Show-AsanActivationCard {
     param($Nic, [string]$IpAddress, [string]$OldName, [string]$NewName)
-    $report = Get-Asan3062Report -Nic $Nic -IpAddress $IpAddress -OldName $OldName -NewName $NewName
+    $report = Get-AsanActivationReport -Nic $Nic -IpAddress $IpAddress -OldName $OldName -NewName $NewName
 
     Write-Host ''
     Write-Host "  ======================= [내선 $SupportExt 보고 카드] =======================" -ForegroundColor White -BackgroundColor DarkRed
@@ -211,11 +211,11 @@ function Set-AsanStaticIPv4 {
         } catch { Write-Verbose $_.Exception.Message }
     }
 
-    # 3단계: 유선은 어댑터 강제 리셋, 무선은 802.1X ASAN 인증 세션 유지 우선
+    # 3단계: 유선은 어댑터 강제 리셋, 무선은 802.1X 지정 SSID 인증 세션 유지 우선
     if (-not $IsWifi) {
         [void](Reset-WiredAdapter -Nic $Nic)
     } else {
-        Write-Host "  -> [3단계] 무선 어댑터 [$nicName] (ASAN 인증 유지 모드) 활성 스택 반영 확인 중..." -ForegroundColor Yellow
+        Write-Host "  -> [3단계] 무선 어댑터 [$nicName] (지정 SSID 인증 유지 모드) 활성 스택 반영 확인 중..." -ForegroundColor Yellow
     }
 
     # 4단계: 최대 6초 폴링 후 영구(Reg) + 활성(OS) 2중 검증

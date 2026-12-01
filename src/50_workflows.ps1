@@ -174,7 +174,7 @@ function Invoke-NetConfigBackup {
     Write-Host '==========================================================================' -ForegroundColor Green
     Write-Host '  [백업 완료] 로컬 디스크에 백업 파일이 생성되었습니다!' -ForegroundColor Green
     Write-Host "   * 저장 경로 : $namedFile" -ForegroundColor White
-    Write-Host "   * 감지 유형 : $(if ($cur.ConnectionType -eq 'WIFI') {'무선(Wi-Fi) -> 복원 시 자동설정.exe + ASAN 연결 절차 자동 작동'} else {'유선(Ethernet)'})" -ForegroundColor Yellow
+    Write-Host "   * 감지 유형 : $(if ($cur.ConnectionType -eq 'WIFI') {'무선(Wi-Fi) -> 복원 시 자동설정.exe + 지정 SSID 연결 절차 자동 작동'} else {'유선(Ethernet)'})" -ForegroundColor Yellow
     Write-Host '==========================================================================' -ForegroundColor Green
     [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
 }
@@ -202,8 +202,7 @@ function Get-AsanBackupJsonFile {
     $candidates = New-Object System.Collections.Generic.List[IO.FileInfo]
     $searchDirs = @(
         [Environment]::GetFolderPath('Desktop'),
-        'C:\Users\admin\Desktop',
-        'C:\Users\Public\Desktop',
+        [Environment]::GetFolderPath('CommonDesktopDirectory'),
         'C:\',
         'D:\'
     ) | Select-Object -Unique
@@ -268,7 +267,7 @@ function Invoke-AsanActivationCheck {
         Test-AsanActivationPing -Gateway $Gateway
     }
     while (-not $passed) {
-        Show-Asan3062Card -Nic $Nic -IpAddress $IpAddress -OldName $OldName -NewName $NewName
+        Show-AsanActivationCard -Nic $Nic -IpAddress $IpAddress -OldName $OldName -NewName $NewName
         $retryKey = if ($wired) { 'B' } else { 'P' }
         $retryLabel = if ($wired) { '유선 어댑터 리셋 및 Ping 재검증' } else { 'Ping 재검증' }
         Write-Host "   통화 후 [$retryKey] $retryLabel" -ForegroundColor Cyan
@@ -439,7 +438,7 @@ function Invoke-NetConfigRestore {
         Write-Host "   * 원본 컴퓨터명 : $origOldName" -ForegroundColor White
         Write-Host "   * 원본 작업그룹 : $targetWg" -ForegroundColor White
         Write-Host "   * 원본 IPv4주소 : $targetIp$(if ($wasDhcp) {'  (참고: 원본은 DHCP 자동할당 상태였음)'} else {''})" -ForegroundColor White
-        Write-Host "   * 백업 연결방식 : $(if ($backupConnType -eq 'WIFI') {'무선 (Wi-Fi -> 복원 시 ASAN 무선망 설치·인증 선행!)'} else {'유선 (Ethernet)'})" -ForegroundColor $(if ($backupConnType -eq 'WIFI') {'Magenta'} else {'Cyan'})
+        Write-Host "   * 백업 연결방식 : $(if ($backupConnType -eq 'WIFI') {'무선 (Wi-Fi -> 복원 시 지정 SSID 무선망 설치·인증 선행!)'} else {'유선 (Ethernet)'})" -ForegroundColor $(if ($backupConnType -eq 'WIFI') {'Magenta'} else {'Cyan'})
         Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
         $preferred = Get-PreferredOldAssetName -ComputerName $origOldName -NetClientAssetId $bData.NetClientAssetId
         if ($preferred -and $preferred -ne $origOldName -and -not (Test-AsanAssetName $origOldName).IsValidFormat) {
@@ -506,7 +505,7 @@ function Invoke-NetConfigRestore {
             $targetName = Request-NewAssetNumber -ReasonMessage '직접 적용할 새 관리번호를 입력하세요.' -SuggestedId $dbMatchedNewId
         }
     } elseif (-not $assetCheck.IsValidFormat) {
-        $targetName = Request-NewAssetNumber -ReasonMessage "기존 이름 [$origOldName] 이(가) 아산병원 표준 관리번호 양식(예: C170116H6)이 아닙니다."
+        $targetName = Request-NewAssetNumber -ReasonMessage "기존 이름 [$origOldName] 이(가) 아산병원 표준 관리번호 양식(예: C179810H6)이 아닙니다."
     } elseif ($assetCheck.Category -eq 'DISPOSAL') {
         Write-Host ''
         Write-Host "  [기종 판별] [$origOldName] 기종: [$($assetCheck.ModelCode)] -> " -NoNewline -ForegroundColor White
@@ -633,7 +632,7 @@ function Invoke-NetConfigRestore {
                     $oldGw = ''
                     break
                 }
-                Write-Host '  [오류] 올바른 IPv4 형식(예: 172.25.152.103)으로 입력하세요.' -ForegroundColor Red
+                Write-Host '  [오류] 올바른 IPv4 형식(예: 192.0.2.152.103)으로 입력하세요.' -ForegroundColor Red
             }
         } elseif ($editChoice -eq '5') {
             while ($true) {
@@ -646,7 +645,7 @@ function Invoke-NetConfigRestore {
                     $oldGw = $newGw
                     break
                 }
-                Write-Host '  [오류] 올바른 IPv4 형식(예: 172.25.152.1 또는 .254)으로 입력하세요.' -ForegroundColor Red
+                Write-Host '  [오류] 올바른 IPv4 형식(예: 192.0.2.152.1 또는 .254)으로 입력하세요.' -ForegroundColor Red
             }
         } elseif ($editChoice -eq '4') {
             $allNics = @(Get-ValidAsanAdapter -TypeFilter 'ALL')
@@ -672,13 +671,13 @@ function Invoke-NetConfigRestore {
         }
     }
 
-    # 4단계: 연결 유형별 사전 게이트 (무선 = 자동설정.exe + ASAN 연결 / 유선 = 랜선 물리 연결 체크)
+    # 4단계: 연결 유형별 사전 게이트 (무선 = 자동설정.exe + 지정 SSID 연결 / 유선 = 랜선 물리 연결 체크)
     $finalIsWifi = ($selectedNic -and (Get-AdapterConnectionType -Nic $selectedNic) -eq 'WIFI')
 
     if ($finalIsWifi) {
         $wifiReady = Invoke-AsanWifiPreparation -WifiNic $selectedNic
         if (-not $wifiReady) {
-            Write-Host '  [취소] ASAN 무선망 연결이 완료되지 않아 IP 복원을 중단했습니다.' -ForegroundColor Yellow
+            Write-Host '  [취소] 지정 SSID 무선망 연결이 완료되지 않아 IP 복원을 중단했습니다.' -ForegroundColor Yellow
             Start-Sleep -Seconds 2
             return
         }
@@ -973,7 +972,7 @@ function Start-AsanConsole {
         Write-Host $script:DbStatusText -ForegroundColor $(if ($script:AssetByOldId.Count -gt 0) { 'Green' } else { 'Yellow' })
         Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
         Write-Host '  [1] ' -NoNewline -ForegroundColor Cyan;    Write-Host '기존 PC 설정 로컬 백업 ' -NoNewline -ForegroundColor White; Write-Host '(유/무선·DHCP 감지 -> 바탕화면/C:\ /D:\)' -ForegroundColor Gray
-        Write-Host '  [2] ' -NoNewline -ForegroundColor Green;   Write-Host '새 PC 설정 복원 및 수정 ' -NoNewline -ForegroundColor White; Write-Host '(DB 매칭 + 무선 ASAN 선연결 + IPv4)' -ForegroundColor Gray
+        Write-Host '  [2] ' -NoNewline -ForegroundColor Green;   Write-Host '새 PC 설정 복원 및 수정 ' -NoNewline -ForegroundColor White; Write-Host '(DB 매칭 + 무선 지정 SSID 선연결 + IPv4)' -ForegroundColor Gray
         Write-Host '  [3] ' -NoNewline -ForegroundColor Yellow;  Write-Host '백업 파일 없이 즉시 수동 세팅 ' -NoNewline -ForegroundColor White; Write-Host '(구 관리번호/IP로 DB 조회 가능)' -ForegroundColor Gray
         Write-Host '  [4] ' -NoNewline -ForegroundColor Magenta; Write-Host '관리번호 교체 DB 빠른 검색 ' -NoNewline -ForegroundColor White; Write-Host '(구번호 / 신번호 / IP 검색)' -ForegroundColor Gray
         Write-Host '  [B] 유선 어댑터 리셋 및 개통 Ping 점검' -ForegroundColor Cyan

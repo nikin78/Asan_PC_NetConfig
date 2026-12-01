@@ -8,7 +8,7 @@
 
 ## 2. 토큰 절약 — 대용량/생성 파일 전체 읽기 금지
 - 아래 파일의 전체 본문은 절대 읽지 않는다:
-  - `data/Asan_AssetDB.csv` (9,846행, 1MB — 스키마 확인 필요 시 PowerShell로 상위 2줄만 조회)
+  - `data/Asan_AssetDB.csv` (스키마 확인 시 헤더만 조회)
   - `reference/Asan_PC_NetConfig_v5.1.txt` (구버전 레거시)
   - `dist/Asan_PC_NetConfig.bat` (빌드 결과물)
 
@@ -21,10 +21,10 @@
   - `netsh interface ipv4`는 숫자 `InterfaceIndex`, `netsh wlan`은 `Invoke-NativeCommandCP949`, 모든 `Read-Host`는 `([string](Read-Host ...)).Trim()`.
 - **WMI 손상 PC 대응:** 골든 이미지 복제 PC에서 `Win32_ComputerSystem`, `NetAdapter`, `NetTCPIP` CIM 호출 실패 시 크래시 없이 레지스트리/.NET/`netsh` 폴백으로 동작해야 한다.
 - **도메인·자산 DB 고정 규칙:**
-  - 네트워크 고정값: 서브넷 `255.255.255.0(/24)`, DNS `10.71.1.5` / `210.122.171.5`, Wi-Fi SSID `ASAN`, 백업서버 `172.25.152.232`, 유지보수실 내선 `3062`.
+  - 네트워크는 /24를 사용한다. DNS, Wi-Fi SSID, 연결 확인 서버, 지원 내선은 승인된 현장값을 Windows 시스템 환경 변수로 제공한다 (README 참조).
   - 기종 분류: 재활용(`S8, S9, D1, H1, H2, H7` + **2024년형 `C24xxxxH3`**) / 폐기(`S5, H4, H5, H6, H8, S4, H0, HS, HD` + **구형 `C13/C14xxxxH3`**).
   - 끝자리 `_` 자동 제거, `DB_IP` 중복(216개 IP) 시 첫 1건 맹목 덮어쓰기 금지(다건 매칭 시 사용자 선택 또는 명확 안내).
-  - `Find-AsanWifiSetupExe`에서 `C:\Users\admin` 전체 무제한 재귀 스캔 금지.
+  - Find-AsanWifiSetupExe는 지정된 하위 폴더의 제한된 깊이만 탐색한다.
 - **NetClient6 규칙:** UIA 금지(실기 0건), `n6cfg.db` 변조·직접 주입 금지. `NC6_LiveProbe_Guide.md`의 검증된 Win32 `Nc6Win32Probe` 패턴(`EnumChildWindows` + `GetClassName` + `GetDlgCtrlID` + `WM_GETTEXT` + **`ClassName == "Edit"` 필터**)을 이식해 `1070`(관리번호), `1085`(사용부서), `1087`(설치장소), `1089`(세부위치), `1050`(사번), `1051`(사용자명), `1053`(부서명), `1055/1057/1059/1061/1063`을 읽는다.
 
 ## 4. 완료 검증 기준

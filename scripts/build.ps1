@@ -10,6 +10,7 @@
 param(
     [string]$ProjectRoot = '',
     [string]$OutputPath  = '',
+    [string]$AssetDbPath = '',
     [switch]$EmbedDb
 )
 
@@ -24,7 +25,7 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
 }
 
 $srcDir       = Join-Path $ProjectRoot 'src'
-$dataCsv      = Join-Path $ProjectRoot 'data\Asan_AssetDB.csv'
+$dataCsv      = if ($AssetDbPath) { $AssetDbPath } else { Join-Path $ProjectRoot 'data\Asan_AssetDB.csv' }
 $launcherPath = Join-Path $srcDir 'launcher.bat'
 $versionPath  = Join-Path $ProjectRoot 'VERSION'
 $versionToken = '@ASAN_VERSION@'
@@ -34,8 +35,8 @@ if (-not (Test-Path -LiteralPath $launcherPath)) {
 }
 if (-not [IO.File]::Exists($versionPath)) { throw "Required VERSION file not found: $versionPath" }
 $version = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($versionPath))
-if ($version -cnotmatch '\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\r?\n)?\z') {
-    throw 'VERSION must contain an ASCII MAJOR.MINOR.PATCH version.'
+if ($version -cnotmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\r?\n)?\z') {
+    throw 'VERSION must contain an ASCII SemVer version.'
 }
 $appVersion = 'v' + $version.Trim()
 
@@ -45,7 +46,7 @@ $moduleOrder = @(
     '10_db_engine.ps1',
     '20_netclient6.ps1',
     '30_network_wifi.ps1',
-    '40_ipv4_3062.ps1',
+    '40_ipv4_activation.ps1',
     '50_workflows.ps1',
     '60_gui_winforms.ps1',
     '61_gui_actions.ps1',

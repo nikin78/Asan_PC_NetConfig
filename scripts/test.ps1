@@ -5,7 +5,10 @@ param([string]$EmbeddedBatPath = '')
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $EmbeddedBatPath) { $EmbeddedBatPath = Join-Path $root 'dist\Asan_PC_NetConfig.bat' }
+if (-not $EmbeddedBatPath) {
+    $EmbeddedBatPath = Join-Path $root 'dist\Asan_PC_NetConfig.test-embedded.bat'
+    & (Join-Path $PSScriptRoot 'build.ps1') -EmbedDb -AssetDbPath (Join-Path $root 'data\Asan_AssetDB.sample.csv') -OutputPath $EmbeddedBatPath
+}
 $EmbeddedBatPath = [IO.Path]::GetFullPath($EmbeddedBatPath)
 $script:passed = 0
 
@@ -16,10 +19,16 @@ function Assert-Equal {
     Write-Host "[PASS] $Name"
 }
 
-foreach ($module in '00_config.ps1', '01_storage.ps1', '10_db_engine.ps1', '20_netclient6.ps1', '30_network_wifi.ps1', '40_ipv4_3062.ps1') {
+foreach ($module in '00_config.ps1', '01_storage.ps1', '10_db_engine.ps1', '20_netclient6.ps1', '30_network_wifi.ps1', '40_ipv4_activation.ps1') {
     $source = [IO.File]::ReadAllText((Join-Path $root "src\$module"), [Text.Encoding]::UTF8)
     . ([scriptblock]::Create($source))
 }
+$script:FixedDnsPrimary = '192.0.2.53'
+$script:FixedDnsSecond = '198.51.100.53'
+$script:TargetWifiSSID = 'Example-WiFi'
+$script:BackupServerIp = '203.0.113.80'
+$script:SupportExt = '1000'
+
 # Load function definitions without entering the interactive dashboard.
 $tokens = $errors = $null
 $source = [IO.File]::ReadAllText((Join-Path $root 'src\50_workflows.ps1'), [Text.Encoding]::UTF8)
@@ -37,15 +46,17 @@ foreach ($model in 'S8', 'S9', 'D1', 'H1', 'H2', 'H7') {
 foreach ($model in 'S5', 'H4', 'H5', 'H6', 'H8', 'S4', 'H0', 'HS', 'HD') {
     Assert-Equal (Test-AsanAssetName "C230000$model").Category 'DISPOSAL' "Model $model is disposed"
 }
-Assert-Equal (Test-AsanAssetName 'C240123H3_').Category 'RECYCLE' 'C24 H3'
-Assert-Equal (Test-AsanAssetName ' c240123h3__ ').Normalized 'C240123H3' 'Trailing underscores stripped'
-Assert-Equal (Test-AsanAssetName 'C130123H3').Category 'DISPOSAL' 'C13 H3'
-Assert-Equal (Test-AsanAssetName 'C140123H3').Category 'DISPOSAL' 'C14 H3'
+Assert-Equal (Test-AsanAssetName 'C249800H3_').Category 'RECYCLE' 'C24 H3'
+Assert-Equal (Test-AsanAssetName ' C249800H3__ ').Normalized 'C249800H3' 'Trailing underscores stripped'
+Assert-Equal (Test-AsanAssetName 'C139801H3').Category 'DISPOSAL' 'C13 H3'
+Assert-Equal (Test-AsanAssetName 'C149802H3').Category 'DISPOSAL' 'C14 H3'
 
 $versionBytes = [IO.File]::ReadAllBytes((Join-Path $root 'VERSION'))
 $version = [Text.Encoding]::ASCII.GetString($versionBytes)
-Assert-Equal ($version -cmatch '\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\r?\n)?\z') $true 'VERSION is ASCII SemVer'
+Assert-Equal ($version -cmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\r?\n)?\z') $true 'VERSION is ASCII SemVer'
 Assert-Equal $AppVersion ('v' + $version.Trim()) 'AppVersion matches VERSION'
+$readme = [IO.File]::ReadAllText((Join-Path $root 'README.md'), [Text.Encoding]::UTF8)
+Assert-Equal ($readme.Contains("**현재 버전 $AppVersion**")) $true 'README matches VERSION'
 $launcherBytes = [IO.File]::ReadAllBytes((Join-Path $root 'src\launcher.bat'))
 Assert-Equal @($launcherBytes | Where-Object { $_ -gt 127 }).Count 0 'Launcher is pure ASCII'
 $launcher = [Text.Encoding]::ASCII.GetString($launcherBytes)
@@ -90,7 +101,7 @@ function Test-AsanLauncherSession {
         foreach ($source in Get-ChildItem -LiteralPath (Join-Path $root 'src') -File) {
             [IO.File]::Copy($source.FullName, (Join-Path $fixtureSrc $source.Name))
         }
-        $fixtureVersion = '42.3.17'
+        $fixtureVersion = '42.3.17-rc.1'
         [IO.File]::WriteAllText((Join-Path $fixture 'VERSION'), $fixtureVersion, [Text.Encoding]::ASCII)
         [IO.File]::WriteAllText($unavailable, 'not a directory')
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -249,21 +260,22 @@ exit 0
 Test-AsanLauncherSession
 
 & {
+    $installerFixture = Join-Path $PSScriptRoot 'installer-fixture'
     function Test-Path {
         param([string]$LiteralPath)
-        $LiteralPath -eq 'C:\Users\admin'
+        $LiteralPath -eq $installerFixture
     }
     function Get-ChildItem {
         param([string]$LiteralPath,[string]$Filter,[switch]$Directory,[switch]$File,[switch]$Recurse,[uint32]$Depth,[string]$ErrorAction)
         if ($Directory) { return }
         Assert-Equal ($File -and $ErrorAction -eq 'SilentlyContinue') $true 'Installer scan selects files and tolerates unreadable folders'
-        Assert-Equal ($LiteralPath -eq 'C:\Users\admin' -and $Recurse -and $Depth -eq 3 -and $Filter -eq '자동설정.exe') $true 'Wi-Fi setup discovery searches bounded levels for the GUI-compatible exact filename'
-        [pscustomobject]@{ FullName = 'C:\Users\admin\wifi\자동설정.exe' }
+        Assert-Equal ($LiteralPath -eq $installerFixture -and $Recurse -and $Depth -eq 3 -and $Filter -eq '자동설정.exe') $true 'Wi-Fi setup discovery searches bounded levels for the GUI-compatible exact filename'
+        [pscustomobject]@{ FullName = (Join-Path $installerFixture 'wifi\자동설정.exe') }
     }
     $savedLaunchDir = $script:OriginalLaunchDir
-    $script:OriginalLaunchDir = 'C:\Users\admin'
+    $script:OriginalLaunchDir = $installerFixture
     try {
-        Assert-Equal (Find-AsanWifiSetupExe) 'C:\Users\admin\wifi\자동설정.exe' 'Wi-Fi setup search returns the usable installer'
+        Assert-Equal (Find-AsanWifiSetupExe) (Join-Path $installerFixture 'wifi\자동설정.exe') 'Wi-Fi setup search returns the usable installer'
     } finally { $script:OriginalLaunchDir = $savedLaunchDir }
 }
 
@@ -385,7 +397,7 @@ try {
     try { $session = $current.SessionId } finally { $current.Dispose() }
     $windows = [Collections.Generic.List[IntPtr]]::new()
     try {
-        foreach ($controls in @(@{1070='OTHER';1050='OTHER'}, @{1089='Old location'}, @{1070='C240123H3';1050='1234'})) {
+        foreach ($controls in @(@{1070='OTHER';1050='OTHER'}, @{1089='Old location'}, @{1070='C249800H3';1050='1234'})) {
             $window = [Nc6TestControls]::Create('Static', '', [IntPtr]::Zero, 0)
             $windows.Add($window)
             $page = [Nc6TestControls]::Create('Static', '', $window, 5034)
@@ -397,7 +409,7 @@ try {
             (New-Nc6FixtureProcess $session $windows[2])
         )
         $nc = Get-NetClient6Info
-        Assert-Equal $nc.NetClientAssetId 'C240123H3' 'NetClient6 uses the current Windows session'
+        Assert-Equal $nc.NetClientAssetId 'C249800H3' 'NetClient6 uses the current Windows session'
         Assert-Equal $nc.NetClientDetailLoc '' 'NetClient6 does not merge data from different windows'
     } finally {
         foreach ($window in $windows) { [void][Nc6TestControls]::DestroyWindow($window) }
@@ -411,20 +423,20 @@ try {
     }
     $guid = '22222222-2222-2222-2222-222222222222'
     $nic = [pscustomobject]@{ InterfaceGuid = $guid; Name = '무선 2'; Status = 'Up' }
-    $wlanLines = @('Name: Wi-Fi', 'State: connected', 'SSID: ASAN', '이름: 무선 2', "GUID: {$guid}", '상태: 연결 끊김')
-    Assert-Equal (Get-WifiConnectionInfo $nic).Connected $false 'A second adapter never inherits an ASAN connection'
-    $wlanLines = @('이름: 무선 2', "GUID: {$guid}", '상태: 연결됨', 'SSID: ASAN', 'AP BSSID: aa:bb:cc:dd:ee:ff')
+    $wlanLines = @('Name: Wi-Fi', 'State: connected', 'SSID: Example-WiFi', '이름: 무선 2', "GUID: {$guid}", '상태: 연결 끊김')
+    Assert-Equal (Get-WifiConnectionInfo $nic).Connected $false 'A second adapter never inherits a target Wi-Fi connection'
+    $wlanLines = @('이름: 무선 2', "GUID: {$guid}", '상태: 연결됨', 'SSID: Example-WiFi', 'AP BSSID: aa:bb:cc:dd:ee:ff')
     $wifi = Get-WifiConnectionInfo $nic
     Assert-Equal $wifi.Connected $true 'Korean WLAN output accepts braced GUIDs'
     Assert-Equal $wifi.BSSID 'aa:bb:cc:dd:ee:ff' 'WLAN output recognizes AP BSSID'
 }
-Assert-Equal (Get-PreferredOldAssetName 'DESKTOP-TEST' 'C240123H3_') 'C240123H3' 'NetClient6 supplies a nonstandard computer name'
-Assert-Equal (Get-PreferredOldAssetName 'C140123HD' 'C240123H3') 'C140123HD' 'Standard computer name takes precedence'
+Assert-Equal (Get-PreferredOldAssetName 'DESKTOP-TEST' 'C249800H3_') 'C249800H3' 'NetClient6 supplies a nonstandard computer name'
+Assert-Equal (Get-PreferredOldAssetName 'C149811HD' 'C249800H3') 'C149811HD' 'Standard computer name takes precedence'
 Assert-Equal (Import-EmbeddedAssetDB $EmbeddedBatPath) $true 'Embedded database loaded in memory'
-Assert-Equal $script:AssetByOldId.Count 9846 'Embedded record count'
-Assert-Equal @($script:AssetByOldId.Values | Where-Object NewID).Count 5082 'Embedded replacement count'
+Assert-Equal $script:AssetByOldId.Count 3 'Embedded record count'
+Assert-Equal @($script:AssetByOldId.Values | Where-Object NewID).Count 2 'Embedded replacement count'
 $duplicates = @($script:AssetByIp.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 })
-Assert-Equal $duplicates.Count 216 'Duplicate IP count'
+Assert-Equal $duplicates.Count 1 'Duplicate IP count'
 $duplicate = $duplicates[0]
 $match = Find-AssetRecord -IpAddress $duplicate.Key
 Assert-Equal $match.Found $false 'Duplicate IP requires selection'
@@ -450,17 +462,17 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     }
     [void][IO.Directory]::CreateDirectory($fixture)
     try {
-        [IO.File]::WriteAllText($raw, "관리번호,IP`r`nC130123H3,192.0.2.5", [Text.Encoding]::UTF8)
-        [IO.File]::WriteAllText($override, "OldID,NewID,Dept,Location,DB_IP`r`nC240123H3,,A,1,192.0.2.4`r`nC140123HD,C260123D8,B,2,192.0.2.4`r`nC240123H3_,C260123D1,,,192.0.2.9", [Text.Encoding]::UTF8)
+        [IO.File]::WriteAllText($raw, "관리번호,IP`r`nC139801H3,192.0.2.5", [Text.Encoding]::UTF8)
+        [IO.File]::WriteAllText($override, "OldID,NewID,Dept,Location,DB_IP`r`nC249800H3,,A,1,192.0.2.4`r`nC149811HD,C269803D8,B,2,192.0.2.4`r`nC249800H3_,C269804D1,,,192.0.2.9", [Text.Encoding]::UTF8)
         Import-AsanAssetDB
         Assert-Equal $script:DbSourceKind 'EXTERNAL_CSV' 'External override has priority'
         Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.4').Candidates.Count 2 'Repeated asset IDs do not create phantom IP candidates'
         Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.9').Found $false 'Old ID and IP indexes agree after merging a repeated asset'
-        Assert-Equal (Find-AssetRecord -OldId 'C240123H3').Record.NewID 'C260123D1' 'Repeated asset fills missing replacement ID'
+        Assert-Equal (Find-AssetRecord -OldId 'C249800H3').Record.NewID 'C269804D1' 'Repeated asset fills missing replacement ID'
         & {
             function Read-Host { '1' }
             $selected = Select-AssetDbMatch -IpAddress '192.0.2.4'
-            Assert-Equal $selected.Record.OldID 'C140123HD' 'Explicit duplicate candidate selected'
+            Assert-Equal $selected.Record.OldID 'C149811HD' 'Explicit duplicate candidate selected'
         }
         [IO.File]::Delete($override)
         Import-AsanAssetDB
@@ -468,7 +480,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         $script:SelfBatPath = ''
         Import-AsanAssetDB
         Assert-Equal $script:DbSourceKind 'RAW_CSV' 'Raw CSV fallback loaded'
-        Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.5').Record.OldID 'C130123H3' 'Raw IP indexed'
+        Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.5').Record.OldID 'C139801H3' 'Raw IP indexed'
     } finally {
         $script:StageDir, $script:OriginalLaunchDir, $script:SelfBatPath = $savedStageDir, $savedLaunchDir, $savedSelf
         [IO.File]::Delete($override)
@@ -553,19 +565,19 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         '<row r="1"><c r="A1" t="s"><v>0</v></c></row>'
         '<row r="2">' + ($inline -f 'B2', '신규 관리번호') + ($inline -f 'C2', '사용부서(소)') +
             ($inline -f 'D2', '설치장소') + ($inline -f 'E2', 'IP') + '</row>'
-        '<row r="3">' + ($inline -f 'A3', 'C240123H3_') + ($inline -f 'B3', '26.07.22') +
-            ($inline -f 'C3', '주간 부서') + ($inline -f 'AN3', 'C260123D8__') + '</row>'
-        '<row r="4">' + ($inline -f 'A4', 'C140123H3') + ($inline -f 'B4', '2026-08-19') +
+        '<row r="3">' + ($inline -f 'A3', 'C249800H3_') + ($inline -f 'B3', '26.07.22') +
+            ($inline -f 'C3', '주간 부서') + ($inline -f 'AN3', 'C269803D8__') + '</row>'
+        '<row r="4">' + ($inline -f 'A4', 'C149802H3') + ($inline -f 'B4', '2026-08-19') +
             ($inline -f 'E4', '확인불가') + '</row>'
     ) -join ''
     $night = @(
         '<row r="1">' + ($inline -f 'E1', '교체작업필요사항') + '</row>'
         '<row r="2">' + ($inline -f 'A2', '관리번호') + ($inline -f 'B2', '신규 관리번호') +
             ($inline -f 'C2', '설치장소') + ($inline -f 'D2', 'IP') + ($inline -f 'F2', '신규 관리번호') + '</row>'
-        '<row r="3">' + ($inline -f 'A3', 'C240123H3') + ($inline -f 'C3', '야간 위치, 2층') +
+        '<row r="3">' + ($inline -f 'A3', 'C249800H3') + ($inline -f 'C3', '야간 위치, 2층') +
             ($inline -f 'D3', '192.0.2.5') + '</row>'
-        '<row r="4">' + ($inline -f 'A4', 'C130123HD') + '<c r="B4"><v>46253</v></c>' +
-            ($inline -f 'D4', '192.0.2.5') + ($inline -f 'F4', 'C260321D8_') + '</row>'
+        '<row r="4">' + ($inline -f 'A4', 'C139812HD') + '<c r="B4"><v>46253</v></c>' +
+            ($inline -f 'D4', '192.0.2.5') + ($inline -f 'F4', 'C269806D8_') + '</row>'
     ) -join ''
     try {
         $file = [IO.File]::Open($xlsx, [IO.FileMode]::CreateNew)
@@ -579,7 +591,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
                     'xl/_rels/workbook.xml.rels' = "<Relationships xmlns='$package'><Relationship Id='day' Type='$office/worksheet' Target='worksheets/day.xml'/><Relationship Id='night' Type='$office/worksheet' Target='/xl/worksheets/night.xml'/><Relationship Id='excluded' Type='$office/worksheet' Target='worksheets/excluded.xml'/><Relationship Id='strings' Type='$office/sharedStrings' Target='sharedStrings.xml'/></Relationships>"
                     'xl/worksheets/day.xml' = "<worksheet xmlns='$main'><sheetData>$day</sheetData></worksheet>"
                     'xl/worksheets/night.xml' = "<worksheet xmlns='$main'><sheetData>$night</sheetData></worksheet>"
-                    'xl/worksheets/excluded.xml' = "<worksheet xmlns='$main'><sheetData>$($day.Replace('C240123H3','C240999H3'))</sheetData></worksheet>"
+                    'xl/worksheets/excluded.xml' = "<worksheet xmlns='$main'><sheetData>$($day.Replace('C249800H3','C249805H3'))</sheetData></worksheet>"
                     'xl/sharedStrings.xml' = "<sst xmlns='$main'><si><r><t>관리</t></r><r><t>번호</t></r></si></sst>"
                 }
                 foreach ($part in $entries.GetEnumerator()) {
@@ -591,19 +603,19 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
 
         $records = Import-AssetDbUpdate -Paths $xlsx
         Assert-Equal $records.Count 3 'XLSX merges shifts and skips disabled sheet'
-        Assert-Equal $records['C240123H3'].NewID 'C260123D8' 'XLSX day alternate column strips repeated trailing underscores'
-        Assert-Equal $records['C240123H3'].ReissuedFlag $true 'XLSX replacement underscore sets reissue'
-        Assert-Equal $records['C240123H3'].Dept '주간 부서' 'XLSX merge preserves day department'
-        Assert-Equal $records['C240123H3'].Location '야간 위치, 2층' 'XLSX merge fills night location'
-        Assert-Equal $records['C240123H3'].DB_IP '192.0.2.5' 'XLSX merge fills night IP'
-        Assert-Equal $records['C140123H3'].NewID '' 'XLSX date text removed'
-        Assert-Equal $records['C140123H3'].DB_IP '' 'XLSX invalid IP removed'
-        Assert-Equal $records['C130123HD'].NewID 'C260321D8' 'XLSX numeric date replaced by night auxiliary column'
+        Assert-Equal $records['C249800H3'].NewID 'C269803D8' 'XLSX day alternate column strips repeated trailing underscores'
+        Assert-Equal $records['C249800H3'].ReissuedFlag $true 'XLSX replacement underscore sets reissue'
+        Assert-Equal $records['C249800H3'].Dept '주간 부서' 'XLSX merge preserves day department'
+        Assert-Equal $records['C249800H3'].Location '야간 위치, 2층' 'XLSX merge fills night location'
+        Assert-Equal $records['C249800H3'].DB_IP '192.0.2.5' 'XLSX merge fills night IP'
+        Assert-Equal $records['C149802H3'].NewID '' 'XLSX date text removed'
+        Assert-Equal $records['C149802H3'].DB_IP '' 'XLSX invalid IP removed'
+        Assert-Equal $records['C139812HD'].NewID 'C269806D8' 'XLSX numeric date replaced by night auxiliary column'
 
-        [IO.File]::WriteAllText($csvPath, "관리번호,교체작업필요사항/신규 관리번호`r`nC140123HD_,C260101D8_", [Text.Encoding]::GetEncoding(949))
-        Assert-Equal (Import-AssetDbUpdate -Paths $csvPath)['C140123HD'].NewID 'C260101D8' 'CP949 raw CSV uses the auxiliary column'
-        [IO.File]::WriteAllText($csvPath, "OldID,NewID,Dept`r`nC240123H3_,C260200D8_,`"외래, 진료`"", [Text.Encoding]::UTF8)
-        Assert-Equal (Import-AssetDbUpdate -Paths $csvPath)['C240123H3'].Dept '외래, 진료' 'Clean CSV preserves quoted department'
+        [IO.File]::WriteAllText($csvPath, "관리번호,교체작업필요사항/신규 관리번호`r`nC149811HD_,C269807D8_", [Text.Encoding]::GetEncoding(949))
+        Assert-Equal (Import-AssetDbUpdate -Paths $csvPath)['C149811HD'].NewID 'C269807D8' 'CP949 raw CSV uses the auxiliary column'
+        [IO.File]::WriteAllText($csvPath, "OldID,NewID,Dept`r`nC249800H3_,C269813D8_,`"외래, 진료`"", [Text.Encoding]::UTF8)
+        Assert-Equal (Import-AssetDbUpdate -Paths $csvPath)['C249800H3'].Dept '외래, 진료' 'Clean CSV preserves quoted department'
 
         $marker = '##__POWERSHELL_' + 'PAYLOAD__'
         $template = "@echo off`r`n$marker`r`nWrite-Host test`r`n"
@@ -629,7 +641,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         }
         Set-AsanAssetDbIndex @{}
         Assert-Equal (Import-EmbeddedAssetDB -BatPath $desktopBat) $true 'Updated batch DB reloads from RAM'
-        Assert-Equal $script:AssetByOldId['C240123H3'].Location '야간 위치, 2층' 'Updated batch preserves quoted CSV fields'
+        Assert-Equal $script:AssetByOldId['C249800H3'].Location '야간 위치, 2층' 'Updated batch preserves quoted CSV fields'
         Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.5').Candidates.Count 2 'Updated batch retains duplicate IP choices'
 
         & {
@@ -733,7 +745,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
 $functionParameters = @{}
 $guiTasks = @()
 foreach ($module in '00_config', '01_storage', '10_db_engine', '20_netclient6', '30_network_wifi',
-        '40_ipv4_3062', '50_workflows', '60_gui_winforms', '61_gui_actions') {
+        '40_ipv4_activation', '50_workflows', '60_gui_winforms', '61_gui_actions') {
     $modulePath = Join-Path $root "src\$module.ps1"
     $moduleAst = [Management.Automation.Language.Parser]::ParseFile($modulePath, [ref]$tokens, [ref]$errors)
     if ($errors) { throw ($errors -join [Environment]::NewLine) }
@@ -747,6 +759,12 @@ foreach ($module in '00_config', '01_storage', '10_db_engine', '20_netclient6', 
         $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Start-AsanUiTask'
     }, $true))
 }
+$script:FixedDnsPrimary = '192.0.2.53'
+$script:FixedDnsSecond = '198.51.100.53'
+$script:TargetWifiSSID = 'Example-WiFi'
+$script:BackupServerIp = '203.0.113.80'
+$script:SupportExt = '1000'
+
 foreach ($task in $guiTasks) {
     $operation = $task.CommandElements[2]
     $inputs = $task.CommandElements[3]
@@ -863,7 +881,7 @@ function New-Object {
     $ping | Add-Member ScriptMethod Dispose {}
     return $ping
 }
-function Show-Asan3062Card { $script:steps.Add('Card') }
+function Show-AsanActivationCard { $script:steps.Add('Card') }
 Assert-Equal (Invoke-AsanActivationCheck -Nic $testNic -IpAddress $testIp -Gateway $testGw) $true 'B retries after ping failure'
 $pings = "Ping:$testGw/1000,Ping:$FixedDnsPrimary/1000,Ping:$BackupServerIp/1000"
 Assert-Equal ($script:steps -join ',') "$pings,Card,Disable,Wait:1500/0,Enable,Wait:0/4,$pings" 'One 1000 ms ping per target before and after reset'

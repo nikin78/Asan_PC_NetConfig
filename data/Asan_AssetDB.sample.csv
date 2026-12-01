@@ -1,0 +1,4 @@
+OldID,NewID,ReissuedFlag,WorkType,Shift,Dept,Location,DB_IP
+C249991H3,C269991D8,N,교체,주간,예시부서,예시장소 A,192.0.2.101
+C139992H3,C269992D8,N,교체,주간,예시부서,예시장소 B,192.0.2.101
+C149993H3,,N,폐기,야간,예시부서,예시장소 C,198.51.100.20

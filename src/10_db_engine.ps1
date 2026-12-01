@@ -212,8 +212,7 @@ function Import-AsanAssetDB {
     if ($OriginalLaunchDir -and (Test-Path -LiteralPath $OriginalLaunchDir)) { $searchDirs += $OriginalLaunchDir }
     $searchDirs += @(
         [Environment]::GetFolderPath('Desktop'),
-        'C:\Users\admin\Desktop',
-        'C:\Users\Public\Desktop',
+        [Environment]::GetFolderPath('CommonDesktopDirectory'),
         'C:\',
         'D:\'
     )

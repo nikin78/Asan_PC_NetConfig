@@ -5,7 +5,7 @@ param()
 $ErrorActionPreference = 'Stop'
 
 # ============================================================================
-# 아산병원 고정 표준값 및 기종 분류 설정
+# 사이트 설정 및 기종 분류
 # ============================================================================
 $script:AppVersion      = '@ASAN_VERSION@'
 if ($script:AppVersion -ceq ('@ASAN_' + 'VERSION@')) {
@@ -16,11 +16,11 @@ if ($script:AppVersion -ceq ('@ASAN_' + 'VERSION@')) {
 }
 $script:FixedSubnetMask = '255.255.255.0'
 $script:FixedPrefixLen  = 24
-$script:FixedDnsPrimary = '10.71.1.5'
-$script:FixedDnsSecond  = '210.122.171.5'
-$script:TargetWifiSSID  = 'ASAN'
-$script:BackupServerIp  = '172.25.152.232'
-$script:SupportExt      = '3062'
+$script:FixedDnsPrimary = ([string][Environment]::GetEnvironmentVariable('ASAN_DNS_PRIMARY', 'Machine')).Trim()
+$script:FixedDnsSecond = ([string][Environment]::GetEnvironmentVariable('ASAN_DNS_SECONDARY', 'Machine')).Trim()
+$script:TargetWifiSSID = ([string][Environment]::GetEnvironmentVariable('ASAN_WIFI_SSID', 'Machine')).Trim()
+$script:BackupServerIp = ([string][Environment]::GetEnvironmentVariable('ASAN_BACKUP_SERVER', 'Machine')).Trim()
+$script:SupportExt = ([string][Environment]::GetEnvironmentVariable('ASAN_SUPPORT_EXTENSION', 'Machine')).Trim()
 
 # 기종 분류 (H3는 관리번호의 취득 연도에 따라 분류)
 $script:RecycleModels   = @('S8', 'S9', 'D1', 'H1', 'H2', 'H7')
@@ -212,7 +212,7 @@ function Request-NewAssetNumber {
             Write-Host "  -> [확인 완료] 관리번호: $inputName (기종: $($chk.ModelCode))" -ForegroundColor Green
             return $inputName
         } else {
-            Write-Host "  [양식 오류] '$inputName' 은(는) 표준 관리번호 양식(예: C260170D8)이 아닙니다." -ForegroundColor Red
+            Write-Host "  [양식 오류] '$inputName' 은(는) 표준 관리번호 양식(예: C269809D8)이 아닙니다." -ForegroundColor Red
             $override = ([string](Read-Host '  표준 양식이 아니더라도 이 이름으로 강제 지정하시겠습니까? (Y/N)')).Trim()
             if ($override -ieq 'Y') { return $inputName }
         }

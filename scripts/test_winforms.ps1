@@ -5,10 +5,16 @@ param([string]$ScreenshotDirectory = '')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = Split-Path -Parent $PSScriptRoot
-foreach ($module in '00_config','01_storage','10_db_engine','20_netclient6','30_network_wifi','40_ipv4_3062','50_workflows','60_gui_winforms','61_gui_actions') {
+foreach ($module in '00_config','01_storage','10_db_engine','20_netclient6','30_network_wifi','40_ipv4_activation','50_workflows','60_gui_winforms','61_gui_actions') {
     $source = [IO.File]::ReadAllText((Join-Path $root "src\$module.ps1"),[Text.Encoding]::UTF8)
     . ([scriptblock]::Create($source))
 }
+$script:FixedDnsPrimary = '192.0.2.53'
+$script:FixedDnsSecond = '198.51.100.53'
+$script:TargetWifiSSID = 'Example-WiFi'
+$script:BackupServerIp = '203.0.113.80'
+$script:SupportExt = '1000'
+
 
 function Assert-Gui {
     param([bool]$Condition,[string]$Message)
@@ -104,23 +110,23 @@ $mock = {
         Write-Host 'Mock NetClient6 probe finished'
         $wired = [pscustomobject]@{ Name = 'Ethernet'; Status = 'Disconnected'; ifIndex = 7; InterfaceGuid = [guid]::NewGuid(); InterfaceDescription = 'Intel LAN'; NdisPhysicalMedium = '802.3' }
         $wifi = [pscustomobject]@{ Name = 'Wi-Fi'; Status = 'Up'; ifIndex = 8; InterfaceGuid = [guid]::NewGuid(); InterfaceDescription = 'Intel Wireless'; NdisPhysicalMedium = 'Native 802.11' }
-        $recordA = [pscustomobject]@{ OldID = 'C240123H3'; NewID = 'C260123D8'; DB_IP = '192.0.2.42'; Dept = '시설팀'; Location = '본관 2층'; WorkType = '교체'; Shift = '주간'; ReissuedFlag = $true }
-        $recordB = [pscustomobject]@{ OldID = 'C140123HD'; NewID = 'C260234D8'; DB_IP = '192.0.2.42'; Dept = '유지보수실'; Location = '별관 1층'; WorkType = '교체'; Shift = '야간'; ReissuedFlag = $false }
+        $recordA = [pscustomobject]@{ OldID = 'C249800H3'; NewID = 'C269803D8'; DB_IP = '192.0.2.42'; Dept = '예시부서 A'; Location = '예시장소 A'; WorkType = '교체'; Shift = '주간'; ReissuedFlag = $true }
+        $recordB = [pscustomobject]@{ OldID = 'C149811HD'; NewID = 'C269808D8'; DB_IP = '192.0.2.42'; Dept = '예시부서 B'; Location = '예시장소 B'; WorkType = '교체'; Shift = '야간'; ReissuedFlag = $false }
         $recordList = [Collections.Generic.List[object]]::new()
         $recordList.Add($recordA)
         $recordList.Add($recordB)
         [pscustomobject]@{
             Info = [pscustomobject]@{
-                ComputerName = 'C240123H3'; PendingName = 'C260123D8'; Workgroup = 'WORKGROUP'
+                ComputerName = 'C249800H3'; PendingName = 'C269803D8'; Workgroup = 'EXAMPLE-WG'
                 ConnectionType = 'WIRED'; IsCableUnplugged = $true; IsDHCP = $true
                 IPAddress = '192.0.2.42'; Gateway = '192.0.2.1'; ActualSubnetMask = $FixedSubnetMask; AdapterName = 'Ethernet'; WifiSSID = ''
             }
-            Devices = @($wired,$wifi); Wired = $wired; Wifi = $wifi; WifiStatus = [pscustomobject]@{ Connected = $true; SSID = 'ASAN' }
-            NetClient = [pscustomobject]@{ NetClientAssetId='C240123H3'; NetClientEmpId='12345'; NetClientDetailLoc='본관 2층' }
+            Devices = @($wired,$wifi); Wired = $wired; Wifi = $wifi; WifiStatus = [pscustomobject]@{ Connected = $true; SSID = 'Example-WiFi' }
+            NetClient = [pscustomobject]@{ NetClientAssetId='C249800H3'; NetClientEmpId='90000001'; NetClientDetailLoc='예시 상세 위치' }
             Locations = @([pscustomobject]@{ Label = '바탕화면'; Path = 'C:\Test' })
             Backups = @()
             Db = [pscustomobject]@{
-                Records = @($recordA,$recordB); ByOldId = @{ C240123H3=$recordA; C140123HD=$recordB }; ByIp = @{ '192.0.2.42'=$recordList }
+                Records = @($recordA,$recordB); ByOldId = @{ C249800H3=$recordA; C149811HD=$recordB }; ByIp = @{ '192.0.2.42'=$recordList }
                 Status = '내장 DB 연결됨 (RAM / 총 9,846대 / 교체매칭 5082건)'
             }
         }
@@ -129,7 +135,7 @@ $mock = {
     function Get-AsanGuiLinkGate {
         param($Job, [switch]$PrepareWifi, [switch]$Reconnect, [switch]$WaitForWifi, [string]$Installer)
         if ($PrepareWifi -or $Reconnect -or $WaitForWifi -or $Installer) { throw 'Wired restore entered Wi-Fi setup.' }
-        if ($Job.Name -ne 'C260123D8' -or $Job.Gateway -ne '192.0.2.1' -or $Job.Type -ne 'WIRED') { throw 'Incorrect restore job.' }
+        if ($Job.Name -ne 'C269803D8' -or $Job.Gateway -ne '192.0.2.1' -or $Job.Type -ne 'WIRED') { throw 'Incorrect restore job.' }
         [pscustomobject]@{ Status='Ready' }
     }
 
@@ -150,7 +156,7 @@ $mock = {
 
     function Set-AsanComputerIdentity {
         param([string]$TargetWorkgroup,[string]$TargetName,[switch]$Detailed)
-        if (-not $Detailed -or $TargetWorkgroup -ne 'WORKGROUP' -or $TargetName -ne 'C260123D8') { throw 'Identity destination mismatch.' }
+        if (-not $Detailed -or $TargetWorkgroup -ne 'EXAMPLE-WG' -or $TargetName -ne 'C269803D8') { throw 'Identity destination mismatch.' }
         [pscustomobject]@{ NeedReboot=$true; ManualRequired=$false }
     }
 }
@@ -200,12 +206,12 @@ $timer.Add_Tick({
         if (-not $ui.Info) { return }
         if ($script:guiTest.Restore) {
             $modal = @([Windows.Forms.Application]::OpenForms | Where-Object { $_.Owner -eq $ui.Form })[0]
-            if ($modal -and $modal.Text -match '3062') {
+            if ($modal -and $modal.Text -match $SupportExt) {
                 Test-GuiLayout $modal
-                Save-GuiScreenshot $modal '3062-report'
+                Save-GuiScreenshot $modal 'activation-report'
                 $card = $modal.Controls[0]
                 $copy = $card.GetControlFromPosition(0,3).Controls[0]
-                Assert-Gui ($copy.Tag.Copy -match '192\.0\.2\.42' -and $copy.Tag.Copy -match '00-11-22-33-44-55') '3062 report exposes IP and MAC for one-click copy'
+                Assert-Gui ($copy.Tag.Copy -match '192\.0\.2\.42' -and $copy.Tag.Copy -match '00-11-22-33-44-55') 'Activation report exposes IP and MAC for one-click copy'
                 $retry = @($card.GetControlFromPosition(0,2).Controls | Where-Object DialogResult -eq Retry)[0]
                 $retry.PerformClick()
                 return
@@ -214,9 +220,9 @@ $timer.Add_Tick({
                 Test-GuiLayout $modal
                 Save-GuiScreenshot $modal 'netclient6-registration'
                 $card = $modal.Controls[0]
-                Assert-Gui ($card.GetControlFromPosition(1,1).Text -eq 'C260123D8' -and
-                    $card.GetControlFromPosition(1,2).Text -eq '12345' -and
-                    $card.GetControlFromPosition(1,3).Text -eq '본관 2층') 'Registration dialog shows the restored ID, employee number and location'
+                Assert-Gui ($card.GetControlFromPosition(1,1).Text -eq 'C269803D8' -and
+                    $card.GetControlFromPosition(1,2).Text -eq '90000001' -and
+                    $card.GetControlFromPosition(1,3).Text -eq '예시 상세 위치') 'Registration dialog shows the restored ID, employee number and location'
                 $modal.CancelButton.PerformClick()
                 return
             }
@@ -243,18 +249,18 @@ $timer.Add_Tick({
         Save-GuiScreenshot $ui.Form 'duplicate-ip-disabled'
         $ui.RestoreCandidate.SelectedIndex = 1
         Set-AsanUiRestoreMatch
-        Assert-Gui ($ui.Fields.Name.Text -eq 'C260234D8' -and $ui.RestoreModel.Category -eq 'DISPOSAL') 'Selected HD candidate proposes its own replacement ID'
+        Assert-Gui ($ui.Fields.Name.Text -eq 'C269808D8' -and $ui.RestoreModel.Category -eq 'DISPOSAL') 'Selected HD candidate proposes its own replacement ID'
         $ui.Fields.Ip.Text = '192.0.2.43'
         Assert-Gui (-not $ui.Apply.Enabled -and $ui.Apply.Tag.Reason -like '*IPv4*') 'Editing the matched IP blocks applying a stale asset'
         $ui.Fields.Ip.Text = '192.0.2.42'
         Assert-Gui $ui.Apply.Enabled 'Restoring the matched IP re-enables apply'
-        $ui.Lookup.Text = 'C240123H3_'
+        $ui.Lookup.Text = 'C249800H3_'
         Find-AsanUiRestoreMatch
-        Assert-Gui ($ui.Lookup.Text -eq 'C240123H3' -and $ui.RestoreMatch.Text.Contains('_') -and $ui.Fields.WorkType.Items.Count -eq 3) 'Trailing underscore notice and C24 H3 upgrade option'
-        $ui.Search.Text = '260234'
+        Assert-Gui ($ui.Lookup.Text -eq 'C249800H3' -and $ui.RestoreMatch.Text.Contains('_') -and $ui.Fields.WorkType.Items.Count -eq 3) 'Trailing underscore notice and C24 H3 upgrade option'
+        $ui.Search.Text = '269808'
         $ui.FilterTimer.Stop()
         Update-AsanUiSearch
-        Assert-Gui ($ui.DbGrid.RowCount -eq 1 -and $ui.DbGrid.Rows[0].Cells[0].Value -eq 'C140123HD') 'DB filter displays the matching asset'
+        Assert-Gui ($ui.DbGrid.RowCount -eq 1 -and $ui.DbGrid.Rows[0].Cells[0].Value -eq 'C149811HD') 'DB filter displays the matching asset'
 
         foreach ($dimensions in @(@(1040,720),@(960,640))) {
             $dpi = [float]($ui.Form.CurrentAutoScaleDimensions.Width / 96)

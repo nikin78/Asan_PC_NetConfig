@@ -112,7 +112,7 @@ function Invoke-AsanGuiIPv4 {
     }
     $nic = Get-AsanGuiJobAdapter $Job
     $result = Set-AsanStaticIPv4 -Nic $nic -TargetIp $Job.IP -TargetGw $Job.Gateway -IsWifi ($Job.Type -eq 'WIFI') -Detailed
-    $report = Get-Asan3062Report -Nic $nic -IpAddress $Job.IP -OldName $Job.OldName -NewName $Job.Name
+    $report = Get-AsanActivationReport -Nic $nic -IpAddress $Job.IP -OldName $Job.OldName -NewName $Job.Name
     if ($result.Status -eq 'Active' -and $Job.Type -eq 'WIFI') {
         $wifi = Get-WifiConnectionInfo -Nic (Get-AsanGuiJobAdapter $Job)
         if (-not $wifi.Connected -or $wifi.SSID -ne $TargetWifiSSID) { $result.Status = 'Failed' }
@@ -126,7 +126,7 @@ function Invoke-AsanGuiActivation {
     if ($Job) {
         $nic = Get-AsanGuiJobAdapter $Job
         $gateway = $Job.Gateway
-        $report = Get-Asan3062Report -Nic $nic -IpAddress $Job.IP -OldName $Job.OldName -NewName $Job.Name
+        $report = Get-AsanActivationReport -Nic $nic -IpAddress $Job.IP -OldName $Job.OldName -NewName $Job.Name
     } else {
         $type = if ($Reset) { 'WIRED' } else { 'AUTO' }
         $nic = Get-TargetNetAdapter -PreferredType $type
@@ -134,7 +134,7 @@ function Invoke-AsanGuiActivation {
         $info = Get-CurrentSystemNetInfo -CustomNic $nic -UseConfiguredGatewayOnly
         $gateway = $info.Gateway
         $name = if ($info.PendingName) { $info.PendingName } else { $info.ComputerName }
-        $report = Get-Asan3062Report -Nic $nic -IpAddress $info.IPAddress -OldName $info.ComputerName -NewName $name
+        $report = Get-AsanActivationReport -Nic $nic -IpAddress $info.IPAddress -OldName $info.ComputerName -NewName $name
     }
     if ($Reset -and (Reset-WiredAdapter -Nic $nic)) { Start-Sleep -Seconds 4 }
     $verified = $true
@@ -319,7 +319,7 @@ function Sync-AsanUiAction {
         $ui.RestoreNotice.ForeColor = $ui.Theme.Deep
     } elseif ($ui.Fields.Adapter.SelectedItem) {
         $adapter = $ui.Fields.Adapter.SelectedItem
-        $note = if ($adapter.Type -eq 'WIFI') { '무선 · 적용 전 ASAN 연결 확인' }
+        $note = if ($adapter.Type -eq 'WIFI') { '무선 · 적용 전 지정 SSID 연결 확인' }
             elseif ($ui.PreferredType -eq 'WIFI' -and -not $ui.Wifi) { '무선 백업 · 어댑터를 장착하거나 유선을 선택하세요.' }
             elseif ($adapter.Nic.Status -ne 'Up') { '유선 · 랜선 연결 및 어댑터 상태를 확인하세요.' }
             else { '유선 · 링크 연결됨' }
@@ -963,8 +963,8 @@ function Stop-AsanUiRestoreStep {
 function Start-AsanUiLinkGate {
     param([switch]$PrepareWifi,[switch]$Reconnect,[switch]$WaitForWifi,[string]$Installer)
     $ui = $script:AsanGui
-    $ui.RestoreProgress = '물리 링크 및 ASAN 연결을 확인하는 중입니다.'
-    $title = if ($Installer) { '자동설정.exe 완료 및 ASAN 연결을 기다리는 중입니다.' } else { $ui.RestoreProgress }
+    $ui.RestoreProgress = '물리 링크 및 지정 SSID 연결을 확인하는 중입니다.'
+    $title = if ($Installer) { '자동설정.exe 완료 및 지정 SSID 연결을 기다리는 중입니다.' } else { $ui.RestoreProgress }
     Start-AsanUiTask $title 'Get-AsanGuiLinkGate' @{
         Job = $ui.RestoreJob; PrepareWifi = $PrepareWifi; Reconnect = $Reconnect; WaitForWifi = $WaitForWifi; Installer = $Installer
     } { param($result) Resolve-AsanUiLinkGate $result }
@@ -985,11 +985,11 @@ function Resolve-AsanUiLinkGate {
             if ($Gate.Setup) { $ui.WifiInstaller = $Gate.Setup }
             $message = @(
                 '무선 설정 프로그램을 실행한 뒤 Wi-Fi 목록에서 ASAN을 선택하고 인증하세요.'
-                '이미 설치했다면 ASAN 연결을 시도하거나 현재 연결을 다시 확인하세요.'
+                '이미 설치했다면 지정 SSID 연결을 시도하거나 현재 연결을 다시 확인하세요.'
                 $(if ($Gate.Link) { "현재 SSID   $($Gate.Link)" })
                 $(if ($ui.WifiInstaller) { "자동설정.exe   $($ui.WifiInstaller)" })
             ) -join [Environment]::NewLine
-            $options = [ordered]@{ Cancel='취소'; Yes='자동설정.exe'; No='설치 파일 선택'; Retry='ASAN 연결 시도'; OK='연결 확인' }
+            $options = [ordered]@{ Cancel='취소'; Yes='자동설정.exe'; No='설치 파일 선택'; Retry='지정 SSID 연결 시도'; OK='연결 확인' }
             $choice = Show-AsanUiDecision 'ASAN 무선 연결' $message $options
             if ($choice -in 'Yes','No') {
                 if ($choice -eq 'No' -or -not $ui.WifiInstaller) {

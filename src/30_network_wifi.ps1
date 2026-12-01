@@ -145,7 +145,7 @@ function Get-TargetNetAdapter {
 }
 
 # ============================================================================
-# 무선망(Wi-Fi) 상태 감지 (CP949 명시 디코딩), 자동설정.exe 최적화 탐색 및 ASAN 연결
+# 무선망(Wi-Fi) 상태 감지 (CP949 명시 디코딩), 자동설정.exe 최적화 탐색 및 지정 SSID 연결
 # ============================================================================
 function Get-WifiConnectionInfo {
     param($Nic)
@@ -194,43 +194,35 @@ function Get-WifiConnectionInfo {
 }
 
 function Find-AsanWifiSetupExe {
+    $profileRoot = [Environment]::GetFolderPath('UserProfile')
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $systemAdmin = Join-Path $env:SystemDrive 'admin'
     $directCandidates = @(
-        'C:\Users\admin\드라이버(win10_x64)\wifi\자동설정.exe',
-        'C:\Users\admin\드라이버(win10x64)\wifi\자동설정.exe',
-        'C:\Users\admin\드라이버(win11_x64)\wifi\자동설정.exe',
-        'C:\Users\admin\드라이버(win11x64)\wifi\자동설정.exe',
-        'C:\Users\admin\win10x64\wifi\자동설정.exe',
-        'C:\Users\admin\win11x64\wifi\자동설정.exe',
-        'C:\Users\admin\wifi\자동설정.exe',
-        'C:\Users\admin\Desktop\admin\드라이버(win10_x64)\wifi\자동설정.exe',
-        'C:\Users\admin\Desktop\admin\드라이버(win10x64)\wifi\자동설정.exe',
-        'C:\Users\admin\Desktop\admin\win10x64\wifi\자동설정.exe',
-        'C:\Users\admin\Desktop\admin\wifi\자동설정.exe',
-        'C:\Users\Public\Desktop\admin\wifi\자동설정.exe',
-        'C:\admin\win10x64\wifi\자동설정.exe',
-        'C:\admin\드라이버(win10_x64)\wifi\자동설정.exe',
-        'C:\admin\wifi\자동설정.exe'
+        foreach ($root in $profileRoot, (Join-Path $desktop 'admin'), $systemAdmin) {
+            if (-not $root) { continue }
+            foreach ($relative in '드라이버(win10_x64)\wifi\자동설정.exe', '드라이버(win10x64)\wifi\자동설정.exe',
+                    '드라이버(win11_x64)\wifi\자동설정.exe', '드라이버(win11x64)\wifi\자동설정.exe',
+                    'win10x64\wifi\자동설정.exe', 'win11x64\wifi\자동설정.exe', 'wifi\자동설정.exe') {
+                Join-Path $root $relative
+            }
+        }
     )
     foreach ($p in $directCandidates) {
-        if (Test-Path -LiteralPath $p) { return $p }
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
     }
 
-    # 최적화: C:\Users\admin 전체 무제한 재귀 스캔 금지 -> 지정된 하위 폴더만 탐색
     $boundedRoots = New-Object System.Collections.Generic.List[string]
-
-    if (Test-Path -LiteralPath 'C:\Users\admin') {
-        $adminSubDirs = @(Get-ChildItem -LiteralPath 'C:\Users\admin' -Directory -ErrorAction SilentlyContinue | Where-Object {
+    if ($profileRoot -and (Test-Path -LiteralPath $profileRoot)) {
+        $profileSubDirs = @(Get-ChildItem -LiteralPath $profileRoot -Directory -ErrorAction SilentlyContinue | Where-Object {
             $_.Name -match '(?i)드라이버|driver|win10|win11|wifi|admin'
         })
-        foreach ($sd in $adminSubDirs) { $boundedRoots.Add($sd.FullName) }
+        foreach ($subdir in $profileSubDirs) { $boundedRoots.Add($subdir.FullName) }
     }
 
     $extraCandidates = @(
-        (Join-Path ([Environment]::GetFolderPath('Desktop')) 'admin'),
-        (Join-Path ([Environment]::GetFolderPath('Desktop')) 'wifi'),
-        'C:\Users\admin\Desktop\admin',
-        'C:\Users\Public\Desktop\admin',
-        'C:\admin',
+        (Join-Path $desktop 'admin'),
+        (Join-Path $desktop 'wifi'),
+        $systemAdmin,
         $OriginalLaunchDir
     )
     foreach ($ec in $extraCandidates) {
@@ -275,7 +267,7 @@ function Invoke-AsanWifiPreparation {
 
     Clear-Host
     Write-Host '==========================================================================' -ForegroundColor Cyan
-    Write-Host '       [무선망(Wi-Fi) 감지] 필수 프로그램 설치 및 ASAN 와이파이 연결      ' -ForegroundColor White -BackgroundColor DarkBlue
+    Write-Host '       [무선망(Wi-Fi) 감지] 필수 프로그램 설치 및 지정 SSID 와이파이 연결      ' -ForegroundColor White -BackgroundColor DarkBlue
     Write-Host '==========================================================================' -ForegroundColor Cyan
     Write-Host ''
     Write-Host '  복원 대상이 [무선(Wi-Fi)] 연결로 감지되었습니다.' -ForegroundColor Yellow
@@ -304,7 +296,6 @@ function Invoke-AsanWifiPreparation {
 
     if (-not $setupExe) {
         Write-Host '  [경고] 지정된 드라이버/wifi 폴더 내에서 자동설정.exe를 자동으로 찾지 못했습니다.' -ForegroundColor Red
-        Write-Host '         (예상 경로: C:\Users\admin\드라이버(win10x64)\wifi\자동설정.exe)' -ForegroundColor Gray
         $manualExe = ([string](Read-Host '  자동설정.exe 전체 경로를 직접 입력하거나, 이미 설치됐으면 Enter로 건너뛰세요')).Trim().Trim('"')
         if ($manualExe -and [IO.Path]::GetFileName($manualExe) -eq '자동설정.exe' -and [IO.File]::Exists($manualExe)) {
             $setupExe = $manualExe
@@ -359,9 +350,9 @@ function Invoke-AsanWifiPreparation {
             Write-Host "  [대기 중] 아직 [$TargetWifiSSID] 와이파이에 연결되지 않았습니다. (링크: $($WifiNic.Status) / WLAN: $($wInfo.State))" -ForegroundColor Yellow
         }
 
-        Write-Host '   [Enter] 로그인 완료 -> ASAN 연결 상태 다시 확인' -ForegroundColor Green
+        Write-Host '   [Enter] 로그인 완료 -> 지정 SSID 연결 상태 다시 확인' -ForegroundColor Green
         Write-Host '   [W]     Wi-Fi 목록 창 다시 열기 (ASAN 선택 및 로그인)' -ForegroundColor Cyan
-        Write-Host '   [A]     ASAN 프로파일 재접속 명령 다시 보내기' -ForegroundColor Yellow
+        Write-Host '   [A]     지정 SSID 프로파일 재접속 명령 다시 보내기' -ForegroundColor Yellow
         Write-Host '   [S]     자동설정.exe 다시 실행' -ForegroundColor Magenta
         Write-Host '   [Q]     무선 연결 취소하고 복원 중단' -ForegroundColor Red
 
