@@ -216,15 +216,45 @@ if ($EmbedDb) {
     if (-not (Test-Path -LiteralPath $dataCsv)) {
         throw "-EmbedDb specified, but DB file was not found: $dataCsv"
     }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $dbRecordCount = 0
+    $csvStream = [IO.File]::OpenRead($dataCsv)
     $ms = [IO.MemoryStream]::new()
     try {
-        $gz = [IO.Compression.GZipStream]::new($ms, [IO.Compression.CompressionLevel]::Optimal, $true)
+        if ($csvStream.ReadByte() -ne 0xEF -or $csvStream.ReadByte() -ne 0xBB -or $csvStream.ReadByte() -ne 0xBF) {
+            $csvStream.Position = 0
+        }
+        $utf8Strict = [Text.UTF8Encoding]::new($false, $true)
+        $csv = [Microsoft.VisualBasic.FileIO.TextFieldParser]::new($csvStream, $utf8Strict, $false, $true)
         try {
-            $csvStream = [IO.File]::OpenRead($dataCsv)
-            try { $csvStream.CopyTo($gz) } finally { $csvStream.Dispose() }
-        } finally { $gz.Dispose() }
+            $csv.SetDelimiters(',')
+            $expected = 'OldID,NewID,ReissuedFlag,WorkType,Shift,Dept,Location,DB_IP'
+            $header = $csv.ReadFields()
+            if ($header.Count -ne 8 -or ($header -join ',') -cne $expected) {
+                throw 'Embedded DB must use the canonical 8-column asset CSV header.'
+            }
+            while (-not $csv.EndOfData) {
+                $fields = $csv.ReadFields()
+                if ($fields.Count -ne 8 -or [string]::IsNullOrWhiteSpace($fields[0])) {
+                    throw 'Embedded DB contains a row with an invalid column count or missing OldID.'
+                }
+                $dbRecordCount++
+            }
+            if (-not $dbRecordCount) { throw 'Embedded DB contains no records.' }
+        } catch [Microsoft.VisualBasic.FileIO.MalformedLineException] {
+            throw ('Embedded DB CSV has invalid quoting on line {0}.' -f $csv.ErrorLineNumber)
+        } catch [Text.DecoderFallbackException] {
+            throw 'Embedded DB CSV must use UTF-8 encoding.'
+        } finally { $csv.Dispose() }
+
+        $csvStream.Position = 0
+        $gz = [IO.Compression.GZipStream]::new($ms, [IO.Compression.CompressionLevel]::Optimal, $true)
+        try { $csvStream.CopyTo($gz) } finally { $gz.Dispose() }
         $gzBytes = $ms.ToArray()
-    } finally { $ms.Dispose() }
+    } finally {
+        $csvStream.Dispose()
+        $ms.Dispose()
+    }
 
     $b64 = [Convert]::ToBase64String($gzBytes)
     $dbEmbeddedBytes = $b64.Length
@@ -275,7 +305,7 @@ Write-Host "   * Output File     : $OutputPath" -ForegroundColor White
 Write-Host "   * File Size       : $([Math]::Round($writtenLength / 1KB, 1)) KB ($writtenLength bytes)" -ForegroundColor Cyan
 Write-Host "   * Loaded Modules  : $($loadedModules -join ', ')" -ForegroundColor Gray
 if ($EmbedDb) {
-    Write-Host "   * Embedded DB     : Included (Base64 size: $([Math]::Round($dbEmbeddedBytes / 1KB, 1)) KB)" -ForegroundColor Yellow
+    Write-Host "   * Embedded DB     : $dbRecordCount records, $($gzBytes.Length) gzip bytes, $dbEmbeddedBytes Base64 bytes" -ForegroundColor Yellow
 } else {
     Write-Host '   * Embedded DB     : Not included (External CSV mode; pass -EmbedDb to embed)' -ForegroundColor DarkGray
 }

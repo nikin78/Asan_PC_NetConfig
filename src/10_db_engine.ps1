@@ -9,41 +9,11 @@ $script:AssetByIp    = @{}
 $script:DbStatusText = '미연결 (수동 입력 모드)'
 $script:DbSourceKind = 'NONE'
 
-function Split-CsvLineFast {
-    param([string]$Line)
-    $fields = New-Object System.Collections.Generic.List[string]
-    if ($null -eq $Line) { return ,$fields.ToArray() }
-
-    $sb = New-Object System.Text.StringBuilder
-    $inQuotes = $false
-    $len = $Line.Length
-
-    for ($i = 0; $i -lt $len; $i++) {
-        $ch = $Line[$i]
-        if ($inQuotes) {
-            if ($ch -eq '"') {
-                if (($i + 1) -lt $len -and $Line[$i + 1] -eq '"') {
-                    [void]$sb.Append('"')
-                    $i++
-                } else {
-                    $inQuotes = $false
-                }
-            } else {
-                [void]$sb.Append($ch)
-            }
-        } else {
-            if ($ch -eq ',') {
-                $fields.Add($sb.ToString())
-                [void]$sb.Clear()
-            } elseif ($ch -eq '"' -and $sb.Length -eq 0) {
-                $inQuotes = $true
-            } else {
-                [void]$sb.Append($ch)
-            }
-        }
-    }
-    $fields.Add($sb.ToString())
-    return ,$fields.ToArray()
+function ConvertTo-AssetCellText {
+    param([string]$Value)
+    $text = $Value.Trim()
+    if ($text -match '^#(?:N\s*[/\\]?\s*A|REF|VALUE|NAME|DIV/0|NUM|NULL|ERROR|SPILL|CALC)(?:[!?.]|\s)*$') { return '' }
+    return $text
 }
 
 function Add-AssetIpRecord {
@@ -101,68 +71,50 @@ function Set-AsanAssetDbIndex {
     foreach ($record in ($Records.Values | Sort-Object OldID)) { Add-AssetIpRecord -Record $record }
 }
 
-function Add-AssetCsvRow {
-    param([System.Collections.Generic.IEnumerable[string]]$Lines)
+function Read-CleanAssetCsv {
+    param([Microsoft.VisualBasic.FileIO.TextFieldParser]$Parser, [string[]]$Header)
 
-    $headerCols = $null
-    $records = @{}
-    $idxOld = -1; $idxNew = -1; $idxRei = -1; $idxWt = -1
-    $idxShf = -1; $idxDep = -1; $idxLoc = -1; $idxIp = -1
-
-    foreach ($rawLine in $Lines) {
-        if ([string]::IsNullOrWhiteSpace($rawLine)) { continue }
-        $line = $rawLine
-        if ($null -eq $headerCols) {
-            if ($line.Length -gt 0 -and [int]$line[0] -eq 0xFEFF) {
-                $line = $line.Substring(1)
-            }
-            $headerCols = Split-CsvLineFast -Line $line
-            for ($c = 0; $c -lt $headerCols.Length; $c++) {
-                $h = $headerCols[$c].Trim()
-                switch -Exact ($h) {
-                    'OldID'        { $idxOld = $c }
-                    'NewID'        { $idxNew = $c }
-                    'ReissuedFlag' { $idxRei = $c }
-                    'WorkType'     { $idxWt  = $c }
-                    'Shift'        { $idxShf = $c }
-                    'Dept'         { $idxDep = $c }
-                    'Location'     { $idxLoc = $c }
-                    'DB_IP'        { $idxIp  = $c }
-                }
-            }
-            if ($idxOld -lt 0) { throw 'Asan_AssetDB CSV 헤더에 OldID 열이 없습니다.' }
-            continue
-        }
-
-        $cols = Split-CsvLineFast -Line $line
-        if ($cols.Length -le $idxOld) { continue }
-
-        $old = ($cols[$idxOld].Trim().ToUpperInvariant() -replace '_+$', '')
-        if (-not $old) { continue }
-
-        $rawNew   = if ($idxNew -ge 0 -and $idxNew -lt $cols.Length) { $cols[$idxNew].Trim().ToUpperInvariant() } else { '' }
-        $reiCol   = if ($idxRei -ge 0 -and $idxRei -lt $cols.Length) { $cols[$idxRei].Trim().ToUpperInvariant() } else { '' }
-        $reissued = ($reiCol -eq 'Y') -or $rawNew.EndsWith('_')
-        $cleanNew = ($rawNew -replace '_+$', '')
-        if ($cleanNew -notmatch $NewAssetRegex) { $cleanNew = '' }
-
-        $ipStr = if ($idxIp -ge 0 -and $idxIp -lt $cols.Length) { $cols[$idxIp].Trim() } else { '' }
-        if (-not (Test-ValidIPv4 -Ip $ipStr)) { $ipStr = '' }
-
-        $rec = [pscustomobject]@{
-            OldID        = $old
-            NewID        = $cleanNew
-            ReissuedFlag = $reissued
-            WorkType     = if ($idxWt  -ge 0 -and $idxWt  -lt $cols.Length) { $cols[$idxWt].Trim()  } else { '' }
-            Shift        = if ($idxShf -ge 0 -and $idxShf -lt $cols.Length) { $cols[$idxShf].Trim() } else { '' }
-            Dept         = if ($idxDep -ge 0 -and $idxDep -lt $cols.Length) { $cols[$idxDep].Trim() } else { '' }
-            Location     = if ($idxLoc -ge 0 -and $idxLoc -lt $cols.Length) { $cols[$idxLoc].Trim() } else { '' }
-            DB_IP        = $ipStr
-        }
-
-        Merge-AssetDbRecord -Records $records -Record $rec
+    $columns = @{}
+    for ($i = 0; $i -lt $Header.Count; $i++) {
+        $field = $Header[$i].Trim()
+        if ($field -notin 'OldID', 'NewID', 'ReissuedFlag', 'WorkType', 'Shift', 'Dept', 'Location', 'DB_IP') { continue }
+        $columns[$field] += @($i)
     }
-    Set-AsanAssetDbIndex -Records $records
+    if (-not $columns.ContainsKey('OldID')) { throw 'Asan_AssetDB CSV 헤더에 OldID 열이 없습니다.' }
+    $records = @{}
+    while (-not $Parser.EndOfData) {
+        $values = Get-AssetRowValueMap -Columns $columns -Cells $Parser.ReadFields()
+        if (-not $values.OldID -or -not $values.OldID.TrimEnd('_')) { continue }
+        $record = New-AssetDbRecord -OldId $values.OldID -NewId $values.NewID -Reissued ($values.ReissuedFlag -ieq 'Y') `
+            -WorkType $values.WorkType -Shift $values.Shift -Dept $values.Dept -Location $values.Location -IpAddress $values.DB_IP
+        Merge-AssetDbRecord -Records $records -Record $record
+    }
+    return $records
+}
+
+function Read-AssetCsvStream {
+    param([IO.Stream]$Stream, [Text.Encoding]$Encoding, [string]$Shift)
+
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $csv = [Microsoft.VisualBasic.FileIO.TextFieldParser]::new($Stream, $Encoding, $true, $true)
+    try {
+        $csv.SetDelimiters(',')
+        $header = $csv.ReadFields()
+        if (-not $Shift -or @($header | ForEach-Object { ([string]$_).Trim() }) -contains 'OldID') {
+            return Read-CleanAssetCsv -Parser $csv -Header $header
+        }
+        $records = @{}
+        $state = @{ Columns = @{}; Previous = @(); Started = $false; Shift = $Shift }
+        Add-RawAssetRow -State $state -Cells $header -RowNumber 1 -Records $records
+        $rowNumber = 1
+        while (-not $csv.EndOfData) {
+            $rowNumber++
+            Add-RawAssetRow -State $state -Cells $csv.ReadFields() -RowNumber $rowNumber -Records $records
+        }
+        return $records
+    } catch [Microsoft.VisualBasic.FileIO.MalformedLineException] {
+        throw ('CSV {0}행의 인용부호 형식이 올바르지 않습니다.' -f $csv.ErrorLineNumber)
+    } finally { $csv.Dispose() }
 }
 
 function Import-EmbeddedAssetDB {
@@ -182,20 +134,15 @@ function Import-EmbeddedAssetDB {
         $batReader.Dispose()
     }
 
-    $memory = $gzip = $csvReader = $null
+    $memory = $gzip = $null
     try {
         $memory = [IO.MemoryStream]::new($compressed, $false)
         $gzip = [IO.Compression.GZipStream]::new($memory, [IO.Compression.CompressionMode]::Decompress, $true)
-        $csvReader = [IO.StreamReader]::new($gzip, [Text.Encoding]::UTF8, $true, 4096, $true)
-        $lines = New-Object System.Collections.Generic.List[string]
-        while ($null -ne ($line = $csvReader.ReadLine())) {
-            $lines.Add($line)
-        }
-        Add-AssetCsvRow -Lines $lines
-        if ($script:AssetByOldId.Count -eq 0) { throw '내장 DB에 자산 레코드가 없습니다.' }
+        $records = Read-AssetCsvStream -Stream $gzip -Encoding ([Text.Encoding]::UTF8)
+        if ($records.Count -eq 0) { throw '내장 DB에 자산 레코드가 없습니다.' }
+        Set-AsanAssetDbIndex -Records $records
         return $true
     } finally {
-        if ($csvReader) { $csvReader.Dispose() }
         if ($gzip) { $gzip.Dispose() }
         if ($memory) { $memory.Dispose() }
     }
@@ -227,8 +174,7 @@ function Import-AsanAssetDB {
 
     if ($dbFile) {
         try {
-            $lines = [IO.File]::ReadLines($dbFile, [Text.Encoding]::UTF8)
-            Add-AssetCsvRow -Lines $lines
+            Set-AsanAssetDbIndex -Records (Read-AssetDbCsv -Path $dbFile -Encoding ([Text.Encoding]::UTF8) -CleanOnly)
             if ($script:AssetByOldId.Count -eq 0) { throw '외부 DB에 자산 레코드가 없습니다.' }
             $mappedCnt = @($script:AssetByOldId.Values | Where-Object { $_.NewID -ne '' }).Count
             $script:DbSourceKind = 'EXTERNAL_CSV'
@@ -296,15 +242,16 @@ function Find-AssetRecord {
 }
 
 function Get-RawAssetColumnMap {
-    param([string[]]$Upper, [string[]]$Lower)
+    param([string[]]$Upper = @(), [string[]]$Lower = @())
 
     $columns = @{}
     $group = ''
     for ($i = 0; $i -lt [Math]::Max($Upper.Count, $Lower.Count); $i++) {
-        $top = ([string]$Upper[$i]) -replace '\s+', ''
-        $bottom = ([string]$Lower[$i]) -replace '\s+', ''
+        # Match aliases using compact labels after collapsing whitespace, including CR/LF.
+        $top = (([string]$Upper[$i]).Trim() -replace '\s+', ' ') -replace ' ', ''
+        $bottom = (([string]$Lower[$i]).Trim() -replace '\s+', ' ') -replace ' ', ''
         if ($top -and $top -notmatch '^Unnamed:') { $group = $top }
-        $label = if ($bottom -and ($bottom -notmatch '^Unnamed:' -or $bottom -match '^Unnamed:39(?:$|_level_)')) { $bottom } else { $top }
+        $label = if ($bottom -and $bottom -notmatch '^Unnamed:') { $bottom } else { $top }
         if ($group -match '교체작업필요사항' -and $bottom -match '^(신규)?관리번호$') {
             $label = '교체작업필요사항/신규관리번호'
         } elseif ($top -eq '관리번호' -and $bottom -match '^(기존|구|신규)$') {
@@ -312,47 +259,72 @@ function Get-RawAssetColumnMap {
         } elseif ($top -eq '신규관리번호' -and $bottom -eq '관리번호') {
             $label = $top
         }
+
         $field = switch -Regex ($label) {
-            '교체작업필요사항/신규관리번호'          { 'AuxNew'; break }
-            '신규관리번호'                          { 'NewID'; break }
-            '(?:^|/)(?:기존|구|전산비품)?관리번호$' { 'OldID'; break }
-            '(?:^|/)IP(?:주소)?$'                   { 'DB_IP'; break }
-            'PC교체'                               { 'Replace'; break }
-            'OS업그레이드'                         { 'Upgrade'; break }
-            '사용부서(?:\(소\)|$)'                  { 'Dept'; break }
-            '설치장소'                             { 'Location'; break }
-            '^Unnamed:39(?:_level_\d+)?$'          { 'DayNew'; break }
+            '^교체작업필요사항/신규관리번호$'          { 'AuxNew'; break }
+            '^신규관리번호$'                           { 'NewID'; break }
+            '^(?:기존|구|전산비품)?관리번호$'           { 'OldID'; break }
+            '^(?:IP(?:주소)?|DB_IP)$'                   { 'DB_IP'; break }
+            '^(?:PC교체)(?:여부|\(Y/N\))?$'             { 'Replace'; break }
+            '^(?:OS업그레이드)(?:여부|\(Y/N\))?$'       { 'Upgrade'; break }
+            '^사용부서(?:\(소\))?$'                     { 'Dept'; break }
+            '^설치장소$'                               { 'Location'; break }
+            '^(?:작업일정\(예정\)|작업예정)$'            { 'Scheduled'; break }
+            '^(?:작업일정\(완료\)|작업완료)$'            { 'Completed'; break }
+            '^(?:반납상태|반납현황)$'                   { 'ReturnStatus'; break }
+            '^운영체제$'                               { 'OperatingSystem'; break }
         }
-        if ($field -and -not $columns.ContainsKey($field)) { $columns[$field] = $i }
+        if ($field) { $columns[$field] += @($i) }
     }
     return $columns
 }
 
-function Add-RawAssetRow {
-    param([hashtable]$State, [string[]]$Cells, [hashtable]$Records)
-
-    $columns = $State.Columns
-    if (-not $State.Started) {
-        $old = if ($columns.ContainsKey('OldID')) { ([string]$Cells[$columns.OldID]).Trim().TrimEnd('_') }
-        if ([string]$old -notmatch $OldAssetRegex) {
-            if ([string]::IsNullOrWhiteSpace(($Cells -join ''))) { return }
-            $detected = Get-RawAssetColumnMap -Upper $State.Previous -Lower $Cells
-            if ($detected.ContainsKey('OldID')) { $State.Columns = $detected }
-            $State.Previous = $Cells
-            return
-        }
-        $State.Started = $true
-    }
-    $old = ([string]$Cells[$columns.OldID]).Trim().TrimEnd('_')
-    if ($old -notmatch $OldAssetRegex) { return }
+function Get-AssetRowValueMap {
+    param([hashtable]$Columns, [string[]]$Cells, [switch]$Raw)
 
     $values = @{}
-    foreach ($key in $columns.Keys) { $values[$key] = ([string]$Cells[$columns[$key]]).Trim() }
-    $new = [string]$values.NewID
-    if ($new -notmatch $RawAssetRegex -and $State.Shift -eq '주간') {
-        $new = if ($columns.ContainsKey('DayNew')) { $values.DayNew } else { ([string]$Cells[39]).Trim() }
+    foreach ($key in $Columns.Keys) {
+        foreach ($index in $Columns[$key]) {
+            $value = ConvertTo-AssetCellText -Value $Cells[$index]
+            if (-not $value) { continue }
+            if ($key -in 'NewID', 'AuxNew' -and $value -notmatch $RawAssetRegex) { continue }
+            if ($Raw -and $key -eq 'OldID' -and
+                $value.TrimEnd('_') -notmatch $OldAssetRegex) { continue }
+            if ($key -eq 'DB_IP' -and -not (Test-ValidIPv4 -Ip $value)) { continue }
+            $values[$key] = $value
+            break
+        }
     }
-    if ($new -notmatch $RawAssetRegex) { $new = $values.AuxNew }
+    return $values
+}
+
+function Add-RawAssetRow {
+    param([hashtable]$State, [string[]]$Cells, [int]$RowNumber, [hashtable]$Records)
+
+    $values = Get-AssetRowValueMap -Columns $State.Columns -Cells $Cells -Raw
+    $old = ([string]$values.OldID).TrimEnd('_')
+    if ($old -notmatch $OldAssetRegex) {
+        if ($State.Started -or $RowNumber -gt 5) { return }
+        $lower = Get-RawAssetColumnMap -Lower $Cells
+        $hasOwnIdHeader = $lower.ContainsKey('OldID')
+        $continuesHeader = $State.HeaderRow -eq ($RowNumber - 1) -and $lower.Count -gt 0
+        if ($hasOwnIdHeader -or $continuesHeader) {
+            $upper = if ($State.PreviousRow -eq ($RowNumber - 1)) { $State.Previous }
+            $detected = if ($upper) { Get-RawAssetColumnMap -Upper $upper -Lower $Cells } else { $lower }
+            if ($detected.ContainsKey('OldID')) {
+                $State.Columns = $detected
+                $State.Indices = [Collections.Generic.HashSet[int]]::new()
+                foreach ($index in $detected.Values) { $State.Indices.UnionWith([int[]]$index) }
+                $State.HeaderRow = $RowNumber
+            }
+        }
+        $State.Previous = $Cells
+        $State.PreviousRow = $RowNumber
+        return
+    }
+
+    $State.Started = $true
+    $new = if ($values.NewID) { $values.NewID } else { $values.AuxNew }
     $work = if ($values.Replace -ieq 'Y') { '교체' } elseif ($values.Upgrade -ieq 'Y') { '업그레이드' }
     $record = New-AssetDbRecord -OldId $old -NewId $new -WorkType $work -Shift $State.Shift `
         -Dept $values.Dept -Location $values.Location -IpAddress $values.DB_IP
@@ -360,39 +332,14 @@ function Add-RawAssetRow {
 }
 
 function Read-AssetDbCsv {
-    param([string]$Path, [Text.Encoding]$Encoding)
+    param([string]$Path, [Text.Encoding]$Encoding, [switch]$CleanOnly)
 
-    $records = @{}
-    $shift = if ([IO.Path]::GetFileName($Path) -match '야간') { '야간' } else { '주간' }
-    $state = @{ Columns = @{}; Previous = @(); Started = $false; Shift = $shift }
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-    $csv = $null
-    try {
-        $csv = [Microsoft.VisualBasic.FileIO.TextFieldParser]::new($stream, $Encoding, $true, $true)
-        $csv.SetDelimiters(',')
-        $columns = @{}
-        $header = $csv.ReadFields()
-        for ($i = 0; $i -lt $header.Count; $i++) { $columns[$header[$i].Trim()] = $i }
-        if ($columns.ContainsKey('OldID')) {
-            while (-not $csv.EndOfData) {
-                $cells = $csv.ReadFields()
-                $values = @{}
-                foreach ($key in $columns.Keys) { $values[$key] = [string]$cells[$columns[$key]] }
-                $record = New-AssetDbRecord -OldId $values.OldID -NewId $values.NewID -Reissued ($values.ReissuedFlag -ieq 'Y') `
-                    -WorkType $values.WorkType -Shift $values.Shift -Dept $values.Dept -Location $values.Location -IpAddress $values.DB_IP
-                if ($record.OldID) { Merge-AssetDbRecord -Records $records -Record $record }
-            }
-        } else {
-            if ($header.Count) { Add-RawAssetRow -State $state -Cells $header -Records $records }
-            while (-not $csv.EndOfData) {
-                Add-RawAssetRow -State $state -Cells $csv.ReadFields() -Records $records
-            }
-        }
-        return $records
-    } finally {
-        try { if ($csv) { $csv.Dispose() } }
-        finally { $stream.Dispose() }
+    $shift = if (-not $CleanOnly) {
+        if ([IO.Path]::GetFileName($Path) -match '야간') { '야간' } else { '주간' }
     }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try { return Read-AssetCsvStream -Stream $stream -Encoding $Encoding -Shift $shift }
+    finally { $stream.Dispose() }
 }
 
 function Import-AssetDbUpdate {
@@ -473,8 +420,20 @@ function Read-AssetXlsxRelation {
 
 function Get-AssetSheetShift {
     param([string]$Name)
-    if ($Name -match '사용안함') { return }
-    if (($Name -replace '\s+', '') -match '^(주간|야간).*작업대상목록') { return $matches[1] }
+    $label = $Name -replace '\s+', ''
+    if ($label -match '사용안함|상세일정|현황|^N[0-3](?:$|[^0-9])') { return }
+    if ($label -match '^작업대상목록(?:\([^)]*\))?(주간|야간)$|^(주간|야간).*작업대상목록') {
+        return $matches[1] + $matches[2]
+    }
+}
+
+function Select-AssetWorkbookSheet {
+    param([object[]]$Sheets)
+    foreach ($shift in '주간', '야간') {
+        $matching = @($Sheets | Where-Object Shift -eq $shift)
+        $preferred = @($matching | Where-Object { ($_.Name -replace '\s+', '') -eq "작업대상목록(행삽입,줄바꿈금지)$shift" })
+        if ($preferred.Count) { $preferred } else { $matching }
+    }
 }
 
 function Read-AssetXlsxSheet {
@@ -483,9 +442,14 @@ function Read-AssetXlsxSheet {
     $reader = Open-AssetZipXml -Zip $Zip -EntryPath $EntryPath
     $state = @{ Columns = @{}; Previous = @(); Started = $false; Shift = $Shift }
     $cells = [Collections.Generic.List[string]]::new(64)
+    $rowNumber = 0
     try {
         while ($reader.Read()) {
             if ($reader.NodeType -ne [Xml.XmlNodeType]::Element -or $reader.LocalName -ne 'row') { continue }
+            $number = 0
+            if ([int]::TryParse($reader.GetAttribute('r'), [ref]$number)) { $rowNumber = $number }
+            else { $rowNumber++ }
+            if ($rowNumber -gt 5 -and -not $state.Columns.Count) { break }
             $cells.Clear()
             $row = $reader.ReadSubtree()
             try {
@@ -500,9 +464,9 @@ function Read-AssetXlsxSheet {
                     }
                     if ($index -ge 16384) { throw '엑셀 열 번호가 범위를 벗어났습니다.' }
                     while ($cells.Count -le $index) { $cells.Add('') }
-                    if ($row.IsEmptyElement -or ($state.Started -and -not $state.Columns.ContainsValue($index) -and
-                        ($Shift -ne '주간' -or $index -ne 39))) { continue }
+                    if ($row.IsEmptyElement -or ($state.Started -and -not $state.Indices.Contains($index))) { continue }
                     $type = $row.GetAttribute('t')
+                    if ($type -eq 'e') { continue }
                     $element = if ($type -eq 'inlineStr') { 't' } else { 'v' }
                     $value = Read-AssetXmlText -Reader $row -Element $element
                     if ($type -eq 's') {
@@ -515,13 +479,13 @@ function Read-AssetXlsxSheet {
                     $cells[$index] = $value
                 }
             } finally { $row.Dispose() }
-            if ($cells.Count) { Add-RawAssetRow -State $state -Cells $cells.ToArray() -Records $Records }
+            if ($cells.Count) { Add-RawAssetRow -State $state -Cells $cells.ToArray() -RowNumber $rowNumber -Records $Records }
         }
     } finally { $reader.Dispose() }
 }
 
 function Read-AssetXlsxZip {
-    param($Zip)
+    param($Zip, [string[]]$SheetNames, [hashtable]$SheetCounts)
     $parts = Read-AssetXlsxRelation -Zip $Zip
     $shared = [Collections.Generic.List[string]]::new()
     if ($parts.SharedStrings) {
@@ -540,18 +504,22 @@ function Read-AssetXlsxZip {
     try {
         while ($reader.Read()) {
             if ($reader.NodeType -ne [Xml.XmlNodeType]::Element -or $reader.LocalName -ne 'sheet') { continue }
-            $shift = Get-AssetSheetShift -Name $reader.GetAttribute('name')
-            if (-not $shift) { continue }
+            $name = $reader.GetAttribute('name')
+            $shift = Get-AssetSheetShift -Name $name
+            if (-not $shift -or ($SheetNames.Count -and $name -cnotin $SheetNames)) { continue }
             $id = $reader.GetAttribute('id', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships')
             if (-not $id) { $id = $reader.GetAttribute('id', 'http://purl.oclc.org/ooxml/officeDocument/relationships') }
             if (-not $id -or -not $parts[$id]) { throw '작업대상목록 시트의 경로를 찾을 수 없습니다.' }
-            $sheets.Add([pscustomobject]@{ Path = $parts[$id]; Shift = $shift })
+            $sheets.Add([pscustomobject]@{ Name = $name; Path = $parts[$id]; Shift = $shift })
         }
     } finally { $reader.Dispose() }
 
     $records = @{}
-    foreach ($sheet in ($sheets | Sort-Object { $_.Shift -eq '야간' })) {
-        Read-AssetXlsxSheet -Zip $Zip -EntryPath $sheet.Path -Shift $sheet.Shift -SharedStrings $shared -Records $records
+    foreach ($sheet in (Select-AssetWorkbookSheet -Sheets $sheets.ToArray())) {
+        $sheetRecords = @{}
+        Read-AssetXlsxSheet -Zip $Zip -EntryPath $sheet.Path -Shift $sheet.Shift -SharedStrings $shared -Records $sheetRecords
+        if ($null -ne $SheetCounts) { $SheetCounts[$sheet.Name] = $sheetRecords.Count }
+        foreach ($record in $sheetRecords.Values) { Merge-AssetDbRecord -Records $records -Record $record }
     }
     return $records
 }
@@ -574,29 +542,39 @@ function Read-AssetWorkbookWithExcel {
         $book = $books.Open($copyPath, 0, $true)
         $sheets = $book.Worksheets
         $records = @{}
-        foreach ($wantedShift in '주간', '야간') {
+        $candidates = @(
             for ($i = 1; $i -le $sheets.Count; $i++) {
-                $sheet = $range = $null
+                $sheet = $sheets.Item($i)
                 try {
-                    $sheet = $sheets.Item($i)
-                    if ((Get-AssetSheetShift -Name $sheet.Name) -ne $wantedShift) { continue }
-                    $range = $sheet.UsedRange
-                    $grid = $range.Value2
-                    if ($grid -isnot [Array] -or $grid.Rank -ne 2) { continue }
-                    $state = @{ Columns = @{}; Previous = @(); Started = $false; Shift = $wantedShift }
-                    $firstCol = $range.Column
-                    $cells = [string[]]::new($firstCol - 1 + $grid.GetLength(1))
-                    for ($r = $grid.GetLowerBound(0); $r -le $grid.GetUpperBound(0); $r++) {
-                        $offset = $firstCol - 1
-                        for ($c = $grid.GetLowerBound(1); $c -le $grid.GetUpperBound(1); $c++) {
-                            $cells[$offset++] = [string]$grid[$r, $c]
-                        }
-                        Add-RawAssetRow -State $state -Cells ([string[]]$cells.Clone()) -Records $records
+                    $name = $sheet.Name
+                    $shift = Get-AssetSheetShift -Name $name
+                    if ($shift) { [pscustomobject]@{ Name = $name; Shift = $shift; Index = $i } }
+                } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($sheet) }
+            }
+        )
+        foreach ($candidate in (Select-AssetWorkbookSheet -Sheets $candidates)) {
+            $sheet = $range = $null
+            try {
+                $sheet = $sheets.Item($candidate.Index)
+                $range = $sheet.UsedRange
+                $grid = $range.Value2
+                if ($grid -isnot [Array] -or $grid.Rank -ne 2) { continue }
+                $state = @{ Columns = @{}; Previous = @(); Started = $false; Shift = $candidate.Shift }
+                $firstCol = $range.Column
+                $rowNumber = $range.Row
+                $cells = [string[]]::new($firstCol - 1 + $grid.GetLength(1))
+                for ($r = $grid.GetLowerBound(0); $r -le $grid.GetUpperBound(0); $r++) {
+                    if ($rowNumber -gt 5 -and -not $state.Columns.Count) { break }
+                    $offset = $firstCol - 1
+                    for ($c = $grid.GetLowerBound(1); $c -le $grid.GetUpperBound(1); $c++) {
+                        $cells[$offset++] = [string]$grid[$r, $c]
                     }
-                } finally {
-                    if ($range) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($range) }
-                    if ($sheet) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($sheet) }
+                    Add-RawAssetRow -State $state -Cells ([string[]]$cells.Clone()) -RowNumber $rowNumber -Records $records
+                    $rowNumber++
                 }
+            } finally {
+                if ($range) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($range) }
+                if ($sheet) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($sheet) }
             }
         }
         return $records
@@ -658,14 +636,19 @@ function Test-FixedAssetDbPath {
     } catch { return $false }
 }
 
+function ConvertTo-AssetDbCsv {
+    param([hashtable]$Records)
+
+    $rows = $Records.Values | Sort-Object OldID | Select-Object OldID, NewID,
+        @{Name='ReissuedFlag'; Expression={ if ($_.ReissuedFlag) { 'Y' } else { '' } }},
+        WorkType, Shift, Dept, Location, DB_IP | ConvertTo-Csv -NoTypeInformation
+    return ($rows -join "`r`n") + "`r`n"
+}
+
 function Write-AssetDbBatch {
     param([string]$SourcePath, [string]$TargetPath, [string]$BackupPath, [hashtable]$Records)
 
-    $csv = $Records.Values | Sort-Object OldID | Select-Object OldID, NewID,
-        @{Name='ReissuedFlag'; Expression={ if ($_.ReissuedFlag) { 'Y' } else { '' } }},
-        WorkType, Shift, Dept, Location, DB_IP | ConvertTo-Csv -NoTypeInformation
-    $csvLines = $csv -replace '\r\n|\n|\r', ' '
-    $csvBytes = [Text.Encoding]::UTF8.GetBytes(($csvLines -join "`r`n") + "`r`n")
+    $csvBytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-AssetDbCsv -Records $Records))
     $memory = [IO.MemoryStream]::new()
     try {
         $gzip = [IO.Compression.GZipStream]::new($memory, [IO.Compression.CompressionLevel]::Optimal, $true)

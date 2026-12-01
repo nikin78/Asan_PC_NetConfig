@@ -54,7 +54,7 @@ Assert-Equal (Test-AsanAssetName 'C149802H3').Category 'DISPOSAL' 'C14 H3'
 $versionBytes = [IO.File]::ReadAllBytes((Join-Path $root 'VERSION'))
 $version = [Text.Encoding]::ASCII.GetString($versionBytes)
 Assert-Equal ($version -cmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\r?\n)?\z') $true 'VERSION is ASCII SemVer'
-Assert-Equal $version.Trim() '0.9.0' 'VERSION matches the release version'
+Assert-Equal $version.Trim() '0.9.1' 'VERSION matches the release version'
 Assert-Equal $AppVersion ('v' + $version.Trim()) 'AppVersion matches VERSION'
 $readme = [IO.File]::ReadAllText((Join-Path $root 'README.md'), [Text.Encoding]::UTF8)
 Assert-Equal ($readme.Contains("**현재 버전 $AppVersion**")) $true 'README matches VERSION'
@@ -546,7 +546,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     }
 }
 
-# Exercise sparse, two-row XLSX headers, shared strings and both replacement columns.
+# Exercise mismatched XLSX headers and the field-update CSV round trip.
 & {
     Add-Type -AssemblyName System.IO.Compression
     $base = Join-Path $PSScriptRoot ('test-batch-' + [guid]::NewGuid().ToString('N'))
@@ -563,22 +563,25 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     $sheetType = 'application/vnd.openxmlformats-officedocument.spreadsheetml'
     $inline = '<c r="{0}" t="inlineStr"><is><t>{1}</t></is></c>'
     $day = @(
-        '<row r="1"><c r="A1" t="s"><v>0</v></c></row>'
-        '<row r="2">' + ($inline -f 'B2', '신규 관리번호') + ($inline -f 'C2', '사용부서(소)') +
-            ($inline -f 'D2', '설치장소') + ($inline -f 'E2', 'IP') + '</row>'
+        '<row r="1"><c r="A1" t="s"><v>0</v></c>' + ($inline -f 'B1', '신규 관리번호') +
+            ($inline -f 'C1', '사용부서&#10; (소)') + ($inline -f 'D1', '설치장소') + ($inline -f 'E1', 'IP') +
+            ($inline -f 'AN1', '신규  관리번호') + '</row>'
         '<row r="3">' + ($inline -f 'A3', 'C249800H3_') + ($inline -f 'B3', '26.07.22') +
             ($inline -f 'C3', '주간 부서') + ($inline -f 'AN3', 'C269803D8__') + '</row>'
-        '<row r="4">' + ($inline -f 'A4', 'C149802H3') + ($inline -f 'B4', '2026-08-19') +
-            ($inline -f 'E4', '확인불가') + '</row>'
+        '<row r="4">' + ($inline -f 'A4', 'C149802H3') + ($inline -f 'B4', '#N / A') +
+            '<c r="D4" t="e"><v>#REF!</v></c>' + ($inline -f 'E4', '확인불가') +
+            ($inline -f 'F4', 'C269808D8') + '</row>'
     ) -join ''
     $night = @(
-        '<row r="1">' + ($inline -f 'E1', '교체작업필요사항') + '</row>'
+        '<row r="1">' + ($inline -f 'A1', '작업대상목록') + '</row>'
         '<row r="2">' + ($inline -f 'A2', '관리번호') + ($inline -f 'B2', '신규 관리번호') +
-            ($inline -f 'C2', '설치장소') + ($inline -f 'D2', 'IP') + ($inline -f 'F2', '신규 관리번호') + '</row>'
-        '<row r="3">' + ($inline -f 'A3', 'C249800H3') + ($inline -f 'C3', '야간 위치, 2층') +
-            ($inline -f 'D3', '192.0.2.5') + '</row>'
+            ($inline -f 'C2', '설치장소') + ($inline -f 'D2', 'IP') + ($inline -f 'E2', '운영체제') +
+            ($inline -f 'F2', '신규&#13;&#10;관리번호') + ($inline -f 'G2', '신규 관리번호') + '</row>'
+        '<row r="3">' + ($inline -f 'A3', 'C249800H3') + ($inline -f 'C3', '야간 위치, &quot;2층&quot;&#10;동쪽') +
+            ($inline -f 'D3', '  192.0.2.5  ') + '</row>'
         '<row r="4">' + ($inline -f 'A4', 'C139812HD') + '<c r="B4"><v>46253</v></c>' +
-            ($inline -f 'D4', '192.0.2.5') + ($inline -f 'F4', 'C269806D8_') + '</row>'
+            ($inline -f 'D4', '192.0.2.5') + ($inline -f 'F4', 'C269806D8_') +
+            ($inline -f 'G4', 'C269809D8') + ($inline -f 'H4', 'C269810D8') + '</row>'
     ) -join ''
     try {
         $file = [IO.File]::Open($xlsx, [IO.FileMode]::CreateNew)
@@ -588,7 +591,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
                 $entries = @{
                     '[Content_Types].xml' = "<Types xmlns='$contentTypes'><Default Extension='rels' ContentType='application/vnd.openxmlformats-package.relationships+xml'/><Default Extension='xml' ContentType='application/xml'/><Override PartName='/xl/workbook.xml' ContentType='$sheetType.sheet.main+xml'/><Override PartName='/xl/worksheets/day.xml' ContentType='$sheetType.worksheet+xml'/><Override PartName='/xl/worksheets/night.xml' ContentType='$sheetType.worksheet+xml'/><Override PartName='/xl/worksheets/excluded.xml' ContentType='$sheetType.worksheet+xml'/><Override PartName='/xl/sharedStrings.xml' ContentType='$sheetType.sharedStrings+xml'/></Types>"
                     '_rels/.rels' = "<Relationships xmlns='$package'><Relationship Id='workbook' Type='$office/officeDocument' Target='xl/workbook.xml'/></Relationships>"
-                    'xl/workbook.xml' = "<workbook xmlns='$main' xmlns:r='$office'><sheets><sheet name='야간 작업대상목록' sheetId='2' r:id='night'/><sheet name='주간 작업대상목록' sheetId='1' r:id='day'/><sheet name='주간 작업대상목록 XXXX사용안함XXXX' sheetId='3' r:id='excluded'/></sheets></workbook>"
+                    'xl/workbook.xml' = "<workbook xmlns='$main' xmlns:r='$office'><sheets><sheet name='작업대상목록(행삽입,줄바꿈금지)야간' sheetId='2' r:id='night'/><sheet name='작업대상목록(행삽입,줄바꿈금지)주간' sheetId='1' r:id='day'/><sheet name='주간 작업대상목록 XXXX사용안함XXXX' sheetId='3' r:id='excluded'/></sheets></workbook>"
                     'xl/_rels/workbook.xml.rels' = "<Relationships xmlns='$package'><Relationship Id='day' Type='$office/worksheet' Target='worksheets/day.xml'/><Relationship Id='night' Type='$office/worksheet' Target='/xl/worksheets/night.xml'/><Relationship Id='excluded' Type='$office/worksheet' Target='worksheets/excluded.xml'/><Relationship Id='strings' Type='$office/sharedStrings' Target='sharedStrings.xml'/></Relationships>"
                     'xl/worksheets/day.xml' = "<worksheet xmlns='$main'><sheetData>$day</sheetData></worksheet>"
                     'xl/worksheets/night.xml' = "<worksheet xmlns='$main'><sheetData>$night</sheetData></worksheet>"
@@ -607,16 +610,30 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         Assert-Equal $records['C249800H3'].NewID 'C269803D8' 'XLSX day alternate column strips repeated trailing underscores'
         Assert-Equal $records['C249800H3'].ReissuedFlag $true 'XLSX replacement underscore sets reissue'
         Assert-Equal $records['C249800H3'].Dept '주간 부서' 'XLSX merge preserves day department'
-        Assert-Equal $records['C249800H3'].Location '야간 위치, 2층' 'XLSX merge fills night location'
+        Assert-Equal $records['C249800H3'].Location ("야간 위치, `"2층`"`n동쪽") 'XLSX merge fills night location'
         Assert-Equal $records['C249800H3'].DB_IP '192.0.2.5' 'XLSX merge fills night IP'
-        Assert-Equal $records['C149802H3'].NewID '' 'XLSX date text removed'
+        Assert-Equal $records['C149802H3'].NewID '' 'XLSX ignores asset IDs in unnamed columns and formula error text'
+        Assert-Equal $records['C149802H3'].Location '' 'XLSX ignores typed formula errors'
         Assert-Equal $records['C149802H3'].DB_IP '' 'XLSX invalid IP removed'
-        Assert-Equal $records['C139812HD'].NewID 'C269806D8' 'XLSX numeric date replaced by night auxiliary column'
+        $aliases = Get-RawAssetColumnMap -Lower @('작업일정 (예정)', '작업 예정', '작업일정(완료)', '작업 완료', '반납상태', '반납현황')
+        foreach ($field in 'Scheduled', 'Completed', 'ReturnStatus') {
+            Assert-Equal $aliases[$field].Count 2 "Raw header aliases map to $field"
+        }
+        foreach ($name in '현황', '상세일정', 'N0', 'N1 작업대상목록 주간', 'N2', 'N3', '주간 작업대상목록 현황') {
+            Assert-Equal (-not (Get-AssetSheetShift -Name $name)) $true "Helper worksheet excluded: $name"
+        }
+        Assert-Equal $records['C139812HD'].NewID 'C269806D8' 'XLSX uses first valid duplicate night ID'
 
         [IO.File]::WriteAllText($csvPath, "관리번호,교체작업필요사항/신규 관리번호`r`nC149811HD_,C269807D8_", [Text.Encoding]::GetEncoding(949))
         Assert-Equal (Import-AssetDbUpdate -Paths $csvPath)['C149811HD'].NewID 'C269807D8' 'CP949 raw CSV uses the auxiliary column'
         [IO.File]::WriteAllText($csvPath, "OldID,NewID,Dept`r`nC249800H3_,C269813D8_,`"외래, 진료`"", [Text.Encoding]::UTF8)
         Assert-Equal (Import-AssetDbUpdate -Paths $csvPath)['C249800H3'].Dept '외래, 진료' 'Clean CSV preserves quoted department'
+        $duplicateCsv = "OldID,NewID,,NewID,Dept,Dept,Location`r`nC249800H3_,#N/A,ignored,C269813D8_,#VALUE!,외래,#NAME?"
+        [IO.File]::WriteAllText($csvPath, $duplicateCsv, [Text.Encoding]::UTF8)
+        $clean = (Import-AssetDbUpdate -Paths $csvPath)['C249800H3']
+        Assert-Equal $clean.NewID 'C269813D8' 'Clean CSV resolves duplicate replacement headers'
+        Assert-Equal $clean.Dept '외래' 'Clean CSV fills the first valid duplicate value'
+        Assert-Equal $clean.Location '' 'Clean CSV drops formula error strings'
 
         $marker = '##__POWERSHELL_' + 'PAYLOAD__'
         $template = "@echo off`r`n$marker`r`nWrite-Host test`r`n"
@@ -642,7 +659,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         }
         Set-AsanAssetDbIndex @{}
         Assert-Equal (Import-EmbeddedAssetDB -BatPath $desktopBat) $true 'Updated batch DB reloads from RAM'
-        Assert-Equal $script:AssetByOldId['C249800H3'].Location '야간 위치, 2층' 'Updated batch preserves quoted CSV fields'
+        Assert-Equal $script:AssetByOldId['C249800H3'].Location ("야간 위치, `"2층`"`n동쪽") 'Updated batch preserves multiline and quoted CSV fields'
         Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.5').Candidates.Count 2 'Updated batch retains duplicate IP choices'
 
         & {

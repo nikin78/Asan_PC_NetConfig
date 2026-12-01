@@ -1,6 +1,6 @@
 # Asan PC NetConfig
 
-**현재 버전 v0.9.0** · 레거시 단일 스크립트 v5.1과 이를 이어받은 v6.x 계보에서, 모듈형 런처와 WinForms GUI의 성숙도를 기준으로 SemVer를 다시 시작합니다. v0.9.0은 비파괴 검증을 통과한 현장 초기 안정화판입니다. 새 스테이징과 시스템 환경 변수 설정 방식은 병원 실기 검증이 더 필요합니다. 기존 v6.x 태그와 릴리즈는 보존합니다.
+**현재 버전 v0.9.1** · 최신 주간·야간 작업대상목록을 내장 DB에 반영했습니다. 현장 [U] 갱신은 시트별 헤더 위치와 표기 차이, 중복 열을 처리합니다. 기존 v6.x 태그와 릴리즈는 보존합니다.
 
 Windows PC 교체나 초기화 전후에 네트워크와 자산 설정을 백업하고 복원하는 도구입니다. WinForms 화면과 대화형 CLI를 제공합니다.
 
@@ -31,7 +31,7 @@ Windows 10 또는 11, Windows PowerShell 5.1, 관리자 권한이 필요합니�
 
 배포본은 내장 DB를 사용합니다. 별도로 배치한 외부 CSV가 있으면 우선 적용됩니다.
 
-[합성 샘플](data/Asan_AssetDB.sample.csv)의 열 순서에 맞춘 UTF-8 CSV를 Asan_AssetDB.csv라는 이름으로 배치 파일과 같은 폴더에 두세요. 열은 OldID, NewID, ReissuedFlag, WorkType, Shift, Dept, Location, DB_IP입니다. 필드에 쉼표가 있으면 큰따옴표로 감싸고, 새 관리번호가 없으면 NewID를 비워 두세요. 동일 IP에 여러 자산이 연결되면 관리번호를 확인해 후보를 선택하세요.
+[합성 샘플](data/Asan_AssetDB.sample.csv)의 열 순서에 맞춘 UTF-8 CSV를 Asan_AssetDB.csv라는 이름으로 배치 파일과 같은 폴더에 두세요. 열은 OldID, NewID, ReissuedFlag, WorkType, Shift, Dept, Location, DB_IP입니다. 필드에 쉼표나 줄바꿈이 있으면 큰따옴표로 감싸고, 새 관리번호가 없으면 NewID를 비워 두세요. 동일 IP에 여러 자산이 연결되면 관리번호를 확인해 후보를 선택하세요.
 
 ## 빌드 및 테스트
 

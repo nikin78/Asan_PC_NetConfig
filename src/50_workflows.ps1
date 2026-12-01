@@ -839,6 +839,7 @@ function Show-NetClientRegistrationHelper {
 function Invoke-AssetDbUpdate {
     Write-Host "`n  [U] 내장 자산 DB 갱신" -ForegroundColor Cyan
     Write-Host '  정제 CSV 또는 원본 XLSX 한 개를 선택하세요. 원본 CSV는 주간과 야간 파일을 함께 지정할 수 있습니다.'
+    Write-Host '  XLSX에서는 주간·야간 작업대상목록 시트의 상위 5행에서 관리번호 헤더를 찾습니다.'
     $paths = [Collections.Generic.List[string]]::new()
     $prompt = '  파일 경로 (Enter=취소)'
     while ($true) {
