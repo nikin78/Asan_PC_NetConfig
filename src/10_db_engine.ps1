@@ -98,13 +98,14 @@ function Set-AsanAssetDbIndex {
     param([hashtable]$Records)
     $script:AssetByOldId = $Records
     $script:AssetByIp = @{}
-    foreach ($record in $Records.Values) { Add-AssetIpRecord -Record $record }
+    foreach ($record in ($Records.Values | Sort-Object OldID)) { Add-AssetIpRecord -Record $record }
 }
 
 function Add-AssetCsvRow {
     param([System.Collections.Generic.IEnumerable[string]]$Lines)
 
     $headerCols = $null
+    $records = @{}
     $idxOld = -1; $idxNew = -1; $idxRei = -1; $idxWt = -1
     $idxShf = -1; $idxDep = -1; $idxLoc = -1; $idxIp = -1
 
@@ -159,9 +160,9 @@ function Add-AssetCsvRow {
             DB_IP        = $ipStr
         }
 
-        $script:AssetByOldId[$old] = $rec
-        Add-AssetIpRecord -Record $rec
+        Merge-AssetDbRecord -Records $records -Record $rec
     }
+    Set-AsanAssetDbIndex -Records $records
 }
 
 function Import-EmbeddedAssetDB {

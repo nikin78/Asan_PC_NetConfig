@@ -1,6 +1,6 @@
 ﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification='Local mocks isolate the development PC from native and system mutations.')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanUiRefresh|AsanConsole|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty)|Remove-Net(IPAddress|Route)|New-(AsanGuiForm|AsanGuiWorker|NetIPAddress|Object))$')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanUiRefresh|AsanConsole|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty|AsanAdapterEnabled)|Remove-Net(IPAddress|Route)|New-(AsanGuiForm|AsanGuiWorker|NetIPAddress|Object|Nc6FixtureProcess))$')]
 param([string]$EmbeddedBatPath = '')
 
 $ErrorActionPreference = 'Stop'
@@ -51,8 +51,7 @@ Assert-Equal @($launcherBytes | Where-Object { $_ -gt 127 }).Count 0 'Launcher i
 $launcher = [Text.Encoding]::ASCII.GetString($launcherBytes)
 Assert-Equal ($launcher -notmatch '(?<!\r)\n|\r(?!\n)') $true 'Launcher uses CRLF'
 Assert-Equal ($launcher -notmatch '[\^|]|(?im)^\s*rem\b.*(?:[&]|\.csv)') $true 'Launcher avoids forbidden metacharacters'
-$appVersionPattern = [regex]::Escape($AppVersion)
-Assert-Equal @([regex]::Matches($launcher, ('(?m)^set "ASAN_STARTUP_BANNER=\[Asan_PC_NetConfig {0} Startup\]"' -f $appVersionPattern))).Count 1 'Launcher startup version matches VERSION'
+Assert-Equal ([regex]::Matches($launcher, '(?m)^set "ASAN_STARTUP_BANNER=\[Asan_PC_NetConfig @ASAN_VERSION@ Startup\]"\r?$').Count) 1 'Launcher uses a build-time version token'
 foreach ($parts in @(@('##__BOOTSTRAP_', 'ENTRY__'), @('##__POWERSHELL_', 'PAYLOAD__'), @('##__EMBEDDED_', 'ASSET_DB__'))) {
     $splitMarker = "'" + $parts[0] + "'+'" + $parts[1] + "'"
     $markerSource = if ($parts[1] -eq 'ASSET_DB__') {
@@ -91,7 +90,8 @@ function Test-AsanLauncherSession {
         foreach ($source in Get-ChildItem -LiteralPath (Join-Path $root 'src') -File) {
             [IO.File]::Copy($source.FullName, (Join-Path $fixtureSrc $source.Name))
         }
-        [IO.File]::Copy((Join-Path $root 'VERSION'), (Join-Path $fixture 'VERSION'))
+        $fixtureVersion = '42.3.17'
+        [IO.File]::WriteAllText((Join-Path $fixture 'VERSION'), $fixtureVersion, [Text.Encoding]::ASCII)
         [IO.File]::WriteAllText($unavailable, 'not a directory')
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $aclText = "O:$($sid)D:P(A;OICI;FA;;;$sid)"
@@ -119,6 +119,9 @@ $global:LASTEXITCODE = Invoke-AsanSession -OriginalPath $env:ASAN_LAUNCH_SOURCE 
         [IO.File]::WriteAllText($bootstrapPath, $bootstrap, $utf8)
         $entry = @'
 if ($args.Count -ne 1 -or $args[0] -cne '--cli') { throw 'CLI argument was not forwarded.' }
+if ($AppVersion -cne $env:ASAN_TEST_VERSION -or $env:ASAN_STARTUP_BANNER -cne "[Asan_PC_NetConfig $($env:ASAN_TEST_VERSION) Startup]") {
+    throw 'The payload and launcher did not use the fixture VERSION.'
+}
 if ($OriginalSelfPath -cne $env:ASAN_TEST_SOURCE -or $OriginalLaunchDir -cne [IO.Path]::GetDirectoryName($env:ASAN_TEST_SOURCE)) {
     throw "Unexpected original file or folder: $OriginalSelfPath"
 }
@@ -176,12 +179,14 @@ exit 0
         $psi.EnvironmentVariables['ASAN_TEST_ACTIVE'] = $active
         $psi.EnvironmentVariables['ASAN_TEST_FAIL'] = '0'
         $psi.EnvironmentVariables['ASAN_TEST_DEFER'] = '0'
+        $psi.EnvironmentVariables['ASAN_TEST_VERSION'] = 'v' + $fixtureVersion
         $process = [Diagnostics.Process]::Start($psi)
         $output = Read-LauncherProbeResult $process
         if ($process.ExitCode -ne 0 -or $output -notmatch 'ASAN_LAUNCH_PROBE_OK') { throw "Launcher fixture failed: $output" }
         Assert-Equal $process.ExitCode 0 'Built batch starts on a Korean path with spaces, parentheses, ampersand and exclamation'
         Assert-Equal ($output -match 'Staging unavailable') $true 'Primary staging failure uses a safe local fallback'
         Assert-Equal ($output -match 'ASAN_LAUNCH_PROBE_OK') $true 'Payload extraction preserves CLI, STA and exact original paths'
+        Assert-Equal ($output.Contains("[Asan_PC_NetConfig v$fixtureVersion Startup]")) $true 'Launcher and payload use the test manifest version'
         Assert-Equal ([IO.Directory]::Exists($stale)) $false 'Unlocked stale session is cleaned before launch'
         Assert-Equal ([IO.File]::Exists((Join-Path $active 'session.lock'))) $true 'Active session lease is preserved'
         Assert-Equal (([IO.File]::GetAttributes($junction) -band [IO.FileAttributes]::ReparsePoint) -ne 0) $true 'Stale session junction is never followed'
@@ -318,6 +323,14 @@ Test-AsanLauncherSession
 
 Initialize-Nc6Win32Probe
 Assert-Equal ([bool]('Nc6Win32Probe' -as [type])) $true 'NetClient6 probe compiles with C# 5.0'
+Initialize-AsanStorageProbe
+Assert-Equal ([AsanStorageBus].Assembly.Location) '' 'Storage probe does not lock a compiler DLL on disk'
+$delay = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Sleep -Seconds 20'))
+$nativeHost = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$native = Invoke-NativeCommandCP949 -FilePath $nativeHost -Arguments "-NoProfile -EncodedCommand $delay" -TimeoutMilliseconds 1500
+Assert-Equal $native.ExitCode -1 'A hung child command returns a failure within its configured deadline'
+Assert-Equal ($native.StdErr -match '1500 ms') $true 'Native timeout is reported in the result'
+Assert-Equal (Invoke-NativeCommandCP949 -FilePath 'cmd.exe' -Arguments '/d /c exit 7').ExitCode 7 'Native command preserves a real exit code'
 $compiler = New-Object System.CodeDom.Compiler.CompilerParameters
 $compiler.CompilerOptions = '/langversion:5'
 Add-Type -CompilerParameters $compiler -TypeDefinition @'
@@ -359,6 +372,52 @@ try {
 } finally {
     [void][Nc6TestControls]::DestroyWindow($window)
 }
+& {
+    function New-Nc6FixtureProcess {
+        param([int]$Session, [IntPtr]$Handle)
+        $testProcess = [pscustomobject]@{ SessionId = $Session; MainWindowHandle = $Handle; HasExited = $false }
+        $testProcess | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+        $testProcess | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+        $testProcess
+    }
+    function Get-Process { param($Name, $ErrorAction) if ($Name -eq 'n6clientui' -and $ErrorAction -eq 'SilentlyContinue') { $fixtureProcesses } }
+    $current = [Diagnostics.Process]::GetCurrentProcess()
+    try { $session = $current.SessionId } finally { $current.Dispose() }
+    $windows = [Collections.Generic.List[IntPtr]]::new()
+    try {
+        foreach ($controls in @(@{1070='OTHER';1050='OTHER'}, @{1089='Old location'}, @{1070='C240123H3';1050='1234'})) {
+            $window = [Nc6TestControls]::Create('Static', '', [IntPtr]::Zero, 0)
+            $windows.Add($window)
+            $page = [Nc6TestControls]::Create('Static', '', $window, 5034)
+            foreach ($id in $controls.Keys) { [void][Nc6TestControls]::Create('Edit', $controls[$id], $page, $id) }
+        }
+        $fixtureProcesses = @(
+            (New-Nc6FixtureProcess ($session + 1) $windows[0])
+            (New-Nc6FixtureProcess $session $windows[1])
+            (New-Nc6FixtureProcess $session $windows[2])
+        )
+        $nc = Get-NetClient6Info
+        Assert-Equal $nc.NetClientAssetId 'C240123H3' 'NetClient6 uses the current Windows session'
+        Assert-Equal $nc.NetClientDetailLoc '' 'NetClient6 does not merge data from different windows'
+    } finally {
+        foreach ($window in $windows) { [void][Nc6TestControls]::DestroyWindow($window) }
+    }
+}
+& {
+    function Invoke-NativeCommandCP949 {
+        param($FilePath, $Arguments)
+        if ($FilePath -ne 'netsh.exe' -or $Arguments -ne 'wlan show interfaces') { throw 'Unexpected WLAN fixture call' }
+        [pscustomobject]@{ ExitCode = 0; Lines = $wlanLines }
+    }
+    $guid = '22222222-2222-2222-2222-222222222222'
+    $nic = [pscustomobject]@{ InterfaceGuid = $guid; Name = '무선 2'; Status = 'Up' }
+    $wlanLines = @('Name: Wi-Fi', 'State: connected', 'SSID: ASAN', '이름: 무선 2', "GUID: {$guid}", '상태: 연결 끊김')
+    Assert-Equal (Get-WifiConnectionInfo $nic).Connected $false 'A second adapter never inherits an ASAN connection'
+    $wlanLines = @('이름: 무선 2', "GUID: {$guid}", '상태: 연결됨', 'SSID: ASAN', 'AP BSSID: aa:bb:cc:dd:ee:ff')
+    $wifi = Get-WifiConnectionInfo $nic
+    Assert-Equal $wifi.Connected $true 'Korean WLAN output accepts braced GUIDs'
+    Assert-Equal $wifi.BSSID 'aa:bb:cc:dd:ee:ff' 'WLAN output recognizes AP BSSID'
+}
 Assert-Equal (Get-PreferredOldAssetName 'DESKTOP-TEST' 'C240123H3_') 'C240123H3' 'NetClient6 supplies a nonstandard computer name'
 Assert-Equal (Get-PreferredOldAssetName 'C140123HD' 'C240123H3') 'C140123HD' 'Standard computer name takes precedence'
 Assert-Equal (Import-EmbeddedAssetDB $EmbeddedBatPath) $true 'Embedded database loaded in memory'
@@ -392,11 +451,14 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     [void][IO.Directory]::CreateDirectory($fixture)
     try {
         [IO.File]::WriteAllText($raw, "관리번호,IP`r`nC130123H3,192.0.2.5", [Text.Encoding]::UTF8)
-        [IO.File]::WriteAllText($override, "OldID,NewID,Dept,Location,DB_IP`r`nC240123H3,,A,1,192.0.2.4`r`nC140123HD,C260123D8,B,2,192.0.2.4", [Text.Encoding]::UTF8)
+        [IO.File]::WriteAllText($override, "OldID,NewID,Dept,Location,DB_IP`r`nC240123H3,,A,1,192.0.2.4`r`nC140123HD,C260123D8,B,2,192.0.2.4`r`nC240123H3_,C260123D1,,,192.0.2.9", [Text.Encoding]::UTF8)
         Import-AsanAssetDB
         Assert-Equal $script:DbSourceKind 'EXTERNAL_CSV' 'External override has priority'
+        Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.4').Candidates.Count 2 'Repeated asset IDs do not create phantom IP candidates'
+        Assert-Equal (Find-AssetRecord -IpAddress '192.0.2.9').Found $false 'Old ID and IP indexes agree after merging a repeated asset'
+        Assert-Equal (Find-AssetRecord -OldId 'C240123H3').Record.NewID 'C260123D1' 'Repeated asset fills missing replacement ID'
         & {
-            function Read-Host { '2' }
+            function Read-Host { '1' }
             $selected = Select-AssetDbMatch -IpAddress '192.0.2.4'
             Assert-Equal $selected.Record.OldID 'C140123HD' 'Explicit duplicate candidate selected'
         }
@@ -416,8 +478,59 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
 }
 
 & {
+    function Test-FixedAssetDbPath { param($Path) [IO.Path]::GetDirectoryName($Path) -eq $PSScriptRoot }
+    $pc = [pscustomobject]@{ ComputerName = 'ASAN-' + [guid]::NewGuid().ToString('N'); IPAddress = '192.0.2.12' }
+    $nc = [pscustomobject]@{
+        NetClientDept = '사용부서'; NetClientUserDept = '부서명'; NetClientIP = '192.0.2.20'
+        NetClientSubnet = '255.255.255.0'; NetClientGateway = '192.0.2.1'; NetClientDns = '192.0.2.53'
+    }
+    $path = $null
+    try {
+        $path = Save-AsanNetworkBackup -cur $pc -nc6 $nc -SaveDir $PSScriptRoot
+        $saved = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($name in $nc.PSObject.Properties.Name) {
+            Assert-Equal $saved.$name $nc.$name "Backup JSON round-trips $name"
+        }
+        $held = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+        try {
+            $nc.NetClientDept = '새 부서'
+            $failed = $false
+            try { [void](Save-AsanNetworkBackup -cur $pc -nc6 $nc -SaveDir $PSScriptRoot) }
+            catch [IO.IOException] { $failed = $true }
+            Assert-Equal $failed $true 'A locked backup rejects replacement'
+            $saved = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-Equal $saved.NetClientDept '사용부서' 'A failed replacement preserves the original backup'
+        } finally { $held.Dispose() }
+        Assert-Equal (Save-AsanNetworkBackup -cur $pc -nc6 $nc -SaveDir $PSScriptRoot) $path 'Backup replacement succeeds once unlocked'
+    } finally {
+        if ($path) { [IO.File]::Delete($path) }
+    }
+}
+
+& {
     function Get-AsanStorageBus { param($Root) if ($Root -eq [IO.Path]::GetPathRoot($PSScriptRoot)) { 7 } }
     Assert-Equal (Test-FixedAssetDbPath -Path $PSScriptRoot) $false 'USB storage bus is rejected even when DriveType is Fixed'
+}
+
+& {
+    function Get-AsanBackupJsonFile { $backups }
+    function Read-Host { $choices.Dequeue() }
+    $choices = [Collections.Generic.Queue[string]]::new()
+    $paths = foreach ($i in 1, 2) { Join-Path $PSScriptRoot ("test-backup-$i-" + [guid]::NewGuid().ToString('N') + '.json') }
+    try {
+        [IO.File]::WriteAllText($paths[0], '{"ComputerName":"ASAN-TEST","IPAddress":"192.0.2.30"}')
+        [IO.File]::WriteAllText($paths[1], '{"ComputerName":"ASAN-TEST",')
+        $backups = @(Get-Item -LiteralPath $paths)
+        foreach ($choice in '99999999999999999999', '3', '2') { $choices.Enqueue($choice) }
+        Assert-Equal (Select-BackupJsonFile).FullName $paths[1] 'Invalid restore selections retry without loading the first backup'
+        $choices.Enqueue('2')
+        $choices.Enqueue('')
+        $restoreWarning = Invoke-NetConfigRestore 3>&1
+        Assert-Equal ($restoreWarning.Message -match '백업을 읽을 수 없습니다') $true 'A malformed backup returns to the CLI menu'
+        Assert-Equal $choices.Count 0 'Invalid JSON stops before any restore inputs or device actions'
+    } finally {
+        foreach ($path in $paths) { [IO.File]::Delete($path) }
+    }
 }
 
 # Exercise sparse, two-row XLSX headers, shared strings and both replacement columns.
@@ -441,7 +554,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         '<row r="2">' + ($inline -f 'B2', '신규 관리번호') + ($inline -f 'C2', '사용부서(소)') +
             ($inline -f 'D2', '설치장소') + ($inline -f 'E2', 'IP') + '</row>'
         '<row r="3">' + ($inline -f 'A3', 'C240123H3_') + ($inline -f 'B3', '26.07.22') +
-            ($inline -f 'C3', '주간 부서') + ($inline -f 'AN3', 'C260123D8_') + '</row>'
+            ($inline -f 'C3', '주간 부서') + ($inline -f 'AN3', 'C260123D8__') + '</row>'
         '<row r="4">' + ($inline -f 'A4', 'C140123H3') + ($inline -f 'B4', '2026-08-19') +
             ($inline -f 'E4', '확인불가') + '</row>'
     ) -join ''
@@ -478,7 +591,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
 
         $records = Import-AssetDbUpdate -Paths $xlsx
         Assert-Equal $records.Count 3 'XLSX merges shifts and skips disabled sheet'
-        Assert-Equal $records['C240123H3'].NewID 'C260123D8' 'XLSX day alternate column and underscore'
+        Assert-Equal $records['C240123H3'].NewID 'C260123D8' 'XLSX day alternate column strips repeated trailing underscores'
         Assert-Equal $records['C240123H3'].ReissuedFlag $true 'XLSX replacement underscore sets reissue'
         Assert-Equal $records['C240123H3'].Dept '주간 부서' 'XLSX merge preserves day department'
         Assert-Equal $records['C240123H3'].Location '야간 위치, 2층' 'XLSX merge fills night location'
@@ -617,6 +730,38 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     Assert-Equal $result.NeedReboot $false 'Failed identity actions do not request a restart'
 }
 
+$functionParameters = @{}
+$guiTasks = @()
+foreach ($module in '00_config', '01_storage', '10_db_engine', '20_netclient6', '30_network_wifi',
+        '40_ipv4_3062', '50_workflows', '60_gui_winforms', '61_gui_actions') {
+    $modulePath = Join-Path $root "src\$module.ps1"
+    $moduleAst = [Management.Automation.Language.Parser]::ParseFile($modulePath, [ref]$tokens, [ref]$errors)
+    if ($errors) { throw ($errors -join [Environment]::NewLine) }
+    foreach ($definition in $moduleAst.EndBlock.Statements) {
+        if ($definition -is [Management.Automation.Language.FunctionDefinitionAst]) {
+            $functionParameters[$definition.Name] = @($definition.Body.ParamBlock.Parameters.Name.VariablePath.UserPath)
+        }
+    }
+    $guiTasks += @($moduleAst.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Start-AsanUiTask'
+    }, $true))
+}
+foreach ($task in $guiTasks) {
+    $operation = $task.CommandElements[2]
+    $inputs = $task.CommandElements[3]
+    if ($operation -isnot [Management.Automation.Language.StringConstantExpressionAst] -or
+        $inputs -isnot [Management.Automation.Language.HashtableAst] -or -not $functionParameters.ContainsKey($operation.Value)) {
+        throw "Invalid GUI runspace operation at line $($task.Extent.StartLineNumber)."
+    }
+    foreach ($pair in $inputs.KeyValuePairs) {
+        if ($pair.Item1.Value -notin $functionParameters[$operation.Value]) {
+            throw "Unknown GUI argument '$($pair.Item1.Value)' for $($operation.Value) at line $($task.Extent.StartLineNumber)."
+        }
+    }
+}
+Assert-Equal ($guiTasks.Count -gt 0) $true "All $($guiTasks.Count) GUI runspace operation signatures match"
+
 if (Get-Module -ListAvailable PSScriptAnalyzer) {
     $scanPaths = (Join-Path $root 'src'), $PSScriptRoot
     $diagnostics = @(Get-ChildItem -LiteralPath $scanPaths -Filter '*.ps1' | ForEach-Object {
@@ -664,6 +809,21 @@ $testGw = '192.0.2.1'
 $script:steps = New-Object System.Collections.Generic.List[string]
 $script:nativeCalls = New-Object System.Collections.Generic.List[string]
 $script:addressStates = New-Object System.Collections.Generic.Queue[string]
+Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp '0.0.0.0' -TargetGw $testGw -Detailed).Status 'Failed' 'IPv4 core rejects unspecified addresses'
+Assert-Equal $script:nativeCalls.Count 0 'Invalid IPv4 does not invoke a network command'
+& {
+    function Set-AsanAdapterEnabled {
+        [CmdletBinding(SupportsShouldProcess)]
+        param($Nic, $Enabled)
+        if ($Nic.ifIndex -ne 42) { throw 'Unexpected adapter reset request' }
+        if ($PSCmdlet.ShouldProcess($Nic.Name, 'Record mock enable state')) {
+            $script:steps.Add([string]$Enabled)
+            if ($Enabled -and @($script:steps | Where-Object { $_ -eq 'True' }).Count -eq 1) { throw 'Transient enable failure' }
+        }
+    }
+    Assert-Equal (Reset-WiredAdapter -Nic $testNic) $true 'Reset recovers from a transient adapter enable failure'
+    Assert-Equal ($script:steps -join ',') 'False,Wait:1500/0,True,Wait:500/0,True' 'Reset retries the enable operation without disabling again'
+}
 foreach ($state in 'Preferred', 'Preferred', 'Preferred', 'Tentative', 'Duplicate') {
     $script:addressStates.Enqueue($state)
 }

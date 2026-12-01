@@ -1,11 +1,11 @@
 # Asan_PC_NetConfig
 
 병원 PC 교체 시 기존 장비의 네트워크·컴퓨터 이름·작업 그룹을 백업하고, 자산 DB와 대조해 새 장비에 복원하는 현장 도구입니다.
-현재 소스 버전은 **v6.1.1**입니다. 정식 배포 시 비공개 GitHub Release에서 `Asan_PC_NetConfig.bat`와 `SHA256SUMS.txt`를 내려받으세요. Windows 10/11의 기본 Windows PowerShell 5.1에서 별도 설치 없이 실행하며, UAC 관리자 권한 승인이 필요합니다.
+정식 배포본 `Asan_PC_NetConfig.bat`와 `SHA256SUMS.txt`는 비공개 GitHub Release에서 내려받을 수 있습니다. Windows 10/11의 Windows PowerShell 5.1에서 실행하며 UAC 관리자 권한 승인이 필요합니다. [최신 릴리즈](https://github.com/nikin78/Asan_PC_NetConfig/releases/latest)
 
 ## 실행 구조와 현장 제약
 
-- 배치 파일을 실행하면 WinForms가 열립니다. 콘솔이 필요하면 `Asan_PC_NetConfig.bat --cli`로 실행하세요. WinForms를 초기화할 수 없는 환경에서도 콘솔 메뉴가 열립니다.
+- 배치 파일을 실행하면 WinForms가 열리고 콘솔이 숨겨집니다. GUI를 시작할 수 없으면 오류 메시지가 표시됩니다. 콘솔로 작업하려면 `Asan_PC_NetConfig.bat --cli`로 실행하세요.
 - 단일 배치 파일에 ASCII 런처, UTF-8 PowerShell 모듈, 선택적 GZip+Base64 자산 DB를 담습니다. 실행 시 `C:\Users\Public\AsanNetCfg`에서 작업하며 정상 종료 시 스테이징을 정리합니다. 내장 DB는 메모리에서 해제합니다.
 - BSone 매체제어 환경에서 USB와 공유폴더는 읽기 전용으로 사용합니다. 백업 및 갱신 결과는 고정 로컬 디스크에 저장합니다.
 - Fasoo DRM으로 보호된 작업표는 현장 PC 권한으로 Excel에서 열 수 있는 경우 Excel 경유로 읽습니다. CSV도 입력할 수 있습니다.
@@ -51,7 +51,7 @@
 
 ## 버전, 빌드, 오프라인 검증
 
-`VERSION`은 `MAJOR.MINOR.PATCH` 형식의 기준입니다. 호환성을 깨는 변경은 MAJOR, 하위 호환 기능 추가는 MINOR, 하위 호환 오류 수정은 PATCH를 올립니다. 버전을 변경할 때 `00_config.ps1`의 `$AppVersion`, `launcher.bat` 시작 로그, Git 태그를 `v{VERSION}` 형식으로 맞춥니다. 빌드는 두 소스의 버전 일치를 검사합니다.
+`VERSION`이 버전의 단일 기준입니다. 빌드는 여기에서 앱 표시 및 런처 시작 로그에 쓸 `v{VERSION}`을 생성합니다. 배포 Git 태그와 릴리즈도 같은 값을 사용합니다. 호환성을 깨는 변경은 MAJOR, 하위 호환 기능 추가는 MINOR, 하위 호환 오류 수정은 PATCH를 올립니다.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1

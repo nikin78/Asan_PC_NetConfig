@@ -60,9 +60,14 @@ function Save-AsanNetworkBackup {
         NetClientEmpId     = $nc6.NetClientEmpId
         NetClientUserName  = $nc6.NetClientUserName
         NetClientDept      = if ($nc6.NetClientDept) { $nc6.NetClientDept } else { $nc6.NetClientUserDept }
+        NetClientUserDept  = $nc6.NetClientUserDept
         NetClientLocation  = $nc6.NetClientLocation
         NetClientDetailLoc = $nc6.NetClientDetailLoc
         NetClientEquipId   = $nc6.NetClientEquipId
+        NetClientIP        = $nc6.NetClientIP
+        NetClientSubnet    = $nc6.NetClientSubnet
+        NetClientGateway   = $nc6.NetClientGateway
+        NetClientDns       = $nc6.NetClientDns
     }
 
     $jsonText  = $backupObj | ConvertTo-Json -Depth 4
@@ -70,8 +75,22 @@ function Save-AsanNetworkBackup {
     if (-not (Test-FixedAssetDbPath -Path $namedFile)) {
         throw '백업을 저장하려면 고정 로컬 디스크 경로를 선택하세요.'
     }
-    $utf8Bom   = New-Object System.Text.UTF8Encoding -ArgumentList $true
-    [IO.File]::WriteAllText($namedFile, $jsonText, $utf8Bom)
+    $tempPath = Join-Path $saveDir ('.AsanNetBackup-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $tempFile = [IO.File]::Open($tempPath, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            $writer = [IO.StreamWriter]::new($tempFile, [Text.UTF8Encoding]::new($true), 4096, $true)
+            try { $writer.Write($jsonText) } finally { $writer.Dispose() }
+            $tempFile.Flush($true)
+        } finally { $tempFile.Dispose() }
+        if ([IO.File]::Exists($namedFile)) {
+            [IO.File]::Replace($tempPath, $namedFile, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tempPath, $namedFile)
+        }
+    } finally {
+        [IO.File]::Delete($tempPath)
+    }
 
     return $namedFile
 }
@@ -227,15 +246,17 @@ function Select-BackupJsonFile {
     }
     Write-Host '   [M] 백업 파일 없이 처음부터 수동 입력' -ForegroundColor Gray
     Write-Host ''
-    $sel = ([string](Read-Host '  불러올 파일 번호 선택 (Enter=1번 / M=수동 / Q=취소)')).Trim()
-    if ($sel -ieq 'Q') { return $null }
-    if ($sel -ieq 'M') { return 'MANUAL_MODE' }
-    if ([string]::IsNullOrWhiteSpace($sel)) { return $candidates[0] }
-    if ($sel -match '^\d+$') {
-        $i = [int]$sel - 1
-        if ($i -ge 0 -and $i -lt $candidates.Count) { return $candidates[$i] }
+    while ($true) {
+        $sel = ([string](Read-Host '  불러올 파일 번호 선택 (Enter=1번 / M=수동 / Q=취소)')).Trim()
+        if ($sel -ieq 'Q') { return $null }
+        if ($sel -ieq 'M') { return 'MANUAL_MODE' }
+        if (-not $sel) { return $candidates[0] }
+        $number = 0
+        if ([int]::TryParse($sel, [ref]$number) -and $number -ge 1 -and $number -le $candidates.Count) {
+            return $candidates[$number - 1]
+        }
+        Write-Warning '목록에 있는 파일 번호를 입력하세요.'
     }
-    return $candidates[0]
 }
 
 function Invoke-AsanActivationCheck {
@@ -378,13 +399,25 @@ function Invoke-NetConfigRestore {
             }
         } else {
             $origOldName = $cur.ComputerName
-            $targetIp    = if ($cur.IPAddress -ne '0.0.0.0') { $cur.IPAddress } else { '172.25.152.100' }
+            $targetIp    = if ($cur.IPAddress -ne '0.0.0.0') { $cur.IPAddress } else { '' }
         }
         $targetName = $origOldName
         $targetWg   = $cur.Workgroup
         $oldGw      = $cur.Gateway
     } else {
-        $bData = Get-Content -LiteralPath $selectedSrc.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+        try {
+            if ($selectedSrc -isnot [IO.FileInfo] -or $selectedSrc.Extension -ne '.json') {
+                throw 'Asan NetConfig 백업 JSON 파일을 선택하세요.'
+            }
+            $bData = Get-Content -LiteralPath $selectedSrc.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($bData -isnot [pscustomobject] -or -not $bData.ComputerName -or -not $bData.PSObject.Properties['IPAddress']) {
+                throw '컴퓨터 이름과 IPv4가 들어 있는 백업이 필요합니다.'
+            }
+        } catch {
+            Write-Warning "백업을 읽을 수 없습니다. $($_.Exception.Message)"
+            [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
+            return
+        }
         $origOldName = ([string]$bData.ComputerName).Trim().ToUpperInvariant()
         $targetName  = $origOldName
         $targetWg    = if ([string]::IsNullOrWhiteSpace($bData.Workgroup)) { 'WORKGROUP' } else { ([string]$bData.Workgroup).Trim().ToUpperInvariant() }
@@ -631,12 +664,10 @@ function Invoke-NetConfigRestore {
                 $nIdx++
             }
             $nSel = ([string](Read-Host "  대상 어댑터 번호 선택 (1-$($allNics.Count))")).Trim()
-            if ($nSel -match '^\d+$') {
-                $ni = [int]$nSel - 1
-                if ($ni -ge 0 -and $ni -lt $allNics.Count) {
-                    $selectedNic = $allNics[$ni]
-                    $missingWifiWarn = $false
-                }
+            $number = 0
+            if ([int]::TryParse($nSel, [ref]$number) -and $number -ge 1 -and $number -le $allNics.Count) {
+                $selectedNic = $allNics[$number - 1]
+                $missingWifiWarn = $false
             }
         }
     }

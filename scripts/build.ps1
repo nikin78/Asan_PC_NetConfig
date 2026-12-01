@@ -26,10 +26,18 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
 $srcDir       = Join-Path $ProjectRoot 'src'
 $dataCsv      = Join-Path $ProjectRoot 'data\Asan_AssetDB.csv'
 $launcherPath = Join-Path $srcDir 'launcher.bat'
+$versionPath  = Join-Path $ProjectRoot 'VERSION'
+$versionToken = '@ASAN_VERSION@'
 
 if (-not (Test-Path -LiteralPath $launcherPath)) {
     throw "Required launcher file not found: $launcherPath"
 }
+if (-not [IO.File]::Exists($versionPath)) { throw "Required VERSION file not found: $versionPath" }
+$version = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($versionPath))
+if ($version -cnotmatch '\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\r?\n)?\z') {
+    throw 'VERSION must contain an ASCII MAJOR.MINOR.PATCH version.'
+}
+$appVersion = 'v' + $version.Trim()
 
 $moduleOrder = @(
     '00_config.ps1',
@@ -97,13 +105,20 @@ function Get-PsCodeText {
 # ============================================================================
 # 1. Validate Section 1 (Pure ASCII Batch Launcher)
 # ============================================================================
-$launcherRaw = ConvertTo-CrLf -Text ([IO.File]::ReadAllText($launcherPath, [Text.Encoding]::UTF8))
+$launcherRaw = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($launcherPath))
 
 for ($idx = 0; $idx -lt $launcherRaw.Length; $idx++) {
     if ([int]$launcherRaw[$idx] -gt 127) {
         throw "Non-ASCII character found in launcher.bat at index $idx. Batch header must be Pure ASCII."
     }
 }
+if ($launcherRaw -match '(?<!\r)\n|\r(?!\n)') {
+    throw 'launcher.bat must use CRLF line endings.'
+}
+if ([regex]::Matches($launcherRaw, '(?m)^set "ASAN_STARTUP_BANNER=\[Asan_PC_NetConfig @ASAN_VERSION@ Startup\]"\r?$').Count -ne 1) {
+    throw 'The launcher must contain one VERSION token in the startup banner.'
+}
+$launcherRaw = $launcherRaw.Replace($versionToken, $appVersion)
 if ($launcherRaw.Contains('^')) {
     throw 'Caret (^) line continuation found in launcher.bat. Keep commands on single lines.'
 }
@@ -135,25 +150,15 @@ foreach ($mod in $moduleOrder) {
         throw "Required module file not found: $modPath"
     }
     $modText = Read-PayloadSource -Path $modPath
-    if ($mod -eq '00_config.ps1') { $configText = $modText }
+    if ($mod -eq '00_config.ps1') {
+        if ([regex]::Matches($modText, '(?m)^\s*\$script:AppVersion\s*=\s*''@ASAN_VERSION@''\s*$').Count -ne 1) {
+            throw '00_config.ps1 must contain one VERSION token in the AppVersion assignment.'
+        }
+        $modText = $modText.Replace($versionToken, $appVersion)
+    }
     [void]$psBuilder.AppendLine($modText.TrimEnd())
     [void]$psBuilder.AppendLine('')
     $loadedModules.Add($mod)
-}
-
-$versionPath = Join-Path $ProjectRoot 'VERSION'
-if (Test-Path -LiteralPath $versionPath) {
-    $version = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($versionPath))
-    if ($version -cnotmatch '\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\r?\n)?\z') {
-        throw 'VERSION must contain an ASCII MAJOR.MINOR.PATCH version.'
-    }
-    $expectedVersion = [regex]::Escape('v' + $version.Trim())
-    $configVersions = [regex]::Matches($configText, '(?m)^\s*\$script:AppVersion\s*=.*$')
-    $startupLogs = [regex]::Matches($launcherRaw, '(?m)^set "ASAN_STARTUP_BANNER=\[Asan_PC_NetConfig [^\r\n]*Startup\]"')
-    if ($configVersions.Count -ne 1 -or $configVersions[0].Value -cnotmatch "^\s*\`$script:AppVersion\s*=\s*'$expectedVersion'\s*$" -or
-        $startupLogs.Count -ne 1 -or $startupLogs[0].Value -cnotmatch ('^set "ASAN_STARTUP_BANNER=\[Asan_PC_NetConfig {0} Startup\]"$' -f $expectedVersion)) {
-        throw 'VERSION, AppVersion and the launcher startup log must match.'
-    }
 }
 
 $psPayload = $psBuilder.ToString()
@@ -264,6 +269,7 @@ if ($extractedPs.Trim().Length -lt 100) {
 
 Write-Host ''
 Write-Host '  [BUILD OK] Asan_PC_NetConfig single-file .bat assembled and verified.' -ForegroundColor Green
+Write-Host "   * Version         : $appVersion" -ForegroundColor White
 Write-Host "   * Output File     : $OutputPath" -ForegroundColor White
 Write-Host "   * File Size       : $([Math]::Round($writtenLength / 1KB, 1)) KB ($writtenLength bytes)" -ForegroundColor Cyan
 Write-Host "   * Loaded Modules  : $($loadedModules -join ', ')" -ForegroundColor Gray

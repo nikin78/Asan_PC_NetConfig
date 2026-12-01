@@ -3,8 +3,9 @@ function Initialize-AsanStorageProbe {
     if (-not ('AsanStorageBus' -as [type])) {
         $compiler = New-Object System.CodeDom.Compiler.CompilerParameters
         $compiler.CompilerOptions = '/langversion:5'
+        $compiler.GenerateInMemory = $true
         if ($CompilerDirectory) { $compiler.TempFiles = [CodeDom.Compiler.TempFileCollection]::new($CompilerDirectory) }
-        Add-Type -CompilerParameters $compiler -ErrorAction Stop -TypeDefinition @'
+        $source = @'
 using System;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -48,6 +49,16 @@ public static class AsanStorageBus
     }
 }
 '@
+        $provider = [Microsoft.CSharp.CSharpCodeProvider]::new()
+        try {
+            $result = $provider.CompileAssemblyFromSource($compiler, $source)
+            if ($result.Errors.HasErrors) { throw ($result.Errors -join [Environment]::NewLine) }
+            # Force the in-memory assembly to load before releasing compiler scratch files.
+            [void]$result.CompiledAssembly
+        } finally {
+            $provider.Dispose()
+            $compiler.TempFiles.Dispose()
+        }
     }
 }
 

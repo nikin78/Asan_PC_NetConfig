@@ -7,7 +7,13 @@ $ErrorActionPreference = 'Stop'
 # ============================================================================
 # 아산병원 고정 표준값 및 기종 분류 설정
 # ============================================================================
-$script:AppVersion      = 'v6.1.1'
+$script:AppVersion      = '@ASAN_VERSION@'
+if ($script:AppVersion -ceq ('@ASAN_' + 'VERSION@')) {
+    # Source scripts loaded directly by the test harness use the repository manifest.
+    $sourceDirectory = if ($PSScriptRoot) { $PSScriptRoot } else { $MyInvocation.PSScriptRoot }
+    $versionPath = Join-Path (Split-Path -Parent $sourceDirectory) 'VERSION'
+    $script:AppVersion = 'v' + [IO.File]::ReadAllText($versionPath, [Text.Encoding]::ASCII).Trim()
+}
 $script:FixedSubnetMask = '255.255.255.0'
 $script:FixedPrefixLen  = 24
 $script:FixedDnsPrimary = '10.71.1.5'
@@ -22,7 +28,7 @@ $script:DisposalModels  = @('S5', 'H4', 'H5', 'H6', 'H8', 'S4', 'H0', 'HS', 'HD'
 
 $script:OldAssetRegex   = '^C\d{6}([A-Z][A-Z0-9])$'
 $script:NewAssetRegex   = '^C\d{6}([A-Z]\d)$'
-$script:RawAssetRegex   = '^C\d{6}[A-Z]\d_?$'
+$script:RawAssetRegex   = '^C\d{6}[A-Z]\d_*$'
 
 # The bootstrap passes staging paths to the application process.
 $script:StageDir = [string]$env:ASAN_STAGE_DIR
@@ -44,7 +50,8 @@ $script:ExcludedNicPattern = '(?i)Bluetooth|블루투스|Personal Area Network|B
 function Invoke-NativeCommandCP949 {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
-        [Parameter(Mandatory = $true)][string]$Arguments
+        [Parameter(Mandatory = $true)][string]$Arguments,
+        [ValidateRange(1, 60000)][int]$TimeoutMilliseconds = 10000
     )
 
     $enc = $null
@@ -55,7 +62,8 @@ function Invoke-NativeCommandCP949 {
     }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName               = $FilePath
+    $psi.FileName               = if ([IO.Path]::IsPathRooted($FilePath)) { $FilePath }
+                                  else { Join-Path ([Environment]::SystemDirectory) $FilePath }
     $psi.Arguments              = $Arguments
     $psi.UseShellExecute        = $false
     $psi.RedirectStandardOutput = $true
@@ -67,10 +75,19 @@ function Invoke-NativeCommandCP949 {
     $proc = $null
     try {
         $proc = [System.Diagnostics.Process]::Start($psi)
+        $clock = [Diagnostics.Stopwatch]::StartNew()
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stderr = $proc.StandardError.ReadToEnd()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutMilliseconds)) {
+            try { $proc.Kill() } catch [InvalidOperationException] { Write-Verbose $_.Exception.Message }
+            throw "명령 실행 제한 시간 초과 ($TimeoutMilliseconds ms): $FilePath"
+        }
+        $remaining = [Math]::Max(0, $TimeoutMilliseconds - [int]$clock.ElapsedMilliseconds)
+        if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdoutTask, $stderrTask), $remaining)) {
+            throw "명령 출력 수신 제한 시간 초과 ($TimeoutMilliseconds ms): $FilePath"
+        }
         $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $proc.WaitForExit()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
         $lines = @()
         if ($stdout) {
             $lines = @($stdout -split "`r?`n")

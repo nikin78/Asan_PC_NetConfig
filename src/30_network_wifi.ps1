@@ -155,42 +155,40 @@ function Get-WifiConnectionInfo {
     $targetGuid = ([string]$Nic.InterfaceGuid).Trim('{}').ToLowerInvariant()
     try {
         $cmdRes = Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments 'wlan show interfaces'
-        $lines  = $cmdRes.Lines
-        $inTargetBlock = $false
-        $anyGuidSeen   = $false
-        $curState = ''
-        $curSsid  = ''
-        $curBssid = ''
-
-        foreach ($line in $lines) {
-            if ($line -match '^\s*GUID\s*:\s*([0-9a-fA-F\-]+)') {
-                $anyGuidSeen = $true
-                $g = $matches[1].Trim().ToLowerInvariant()
-                $inTargetBlock = ($g -eq $targetGuid)
-                if ($inTargetBlock) {
-                    $curState = ''
-                    $curSsid  = ''
-                    $curBssid = ''
-                }
-                continue
-            }
-            if ($inTargetBlock -or (-not $anyGuidSeen)) {
-                if ($line -match '^\s*(State|상태)\s*:\s*(.+)$') {
-                    $curState = $matches[2].Trim()
-                } elseif ($line -match '^\s*SSID\s*:\s*(.+)$') {
-                    $curSsid = $matches[1].Trim()
-                } elseif ($line -match '^\s*BSSID\s*:\s*(.+)$') {
-                    $curBssid = $matches[1].Trim()
-                }
+        if ($cmdRes.ExitCode -ne 0) {
+            Write-Warning "무선 상태 확인 실패 (netsh 종료 코드 $($cmdRes.ExitCode)). Windows 위치 액세스 및 WLAN 서비스를 확인하세요."
+            return $result
+        }
+        $blocks = [Collections.Generic.List[hashtable]]::new()
+        $block = @{}
+        $blocks.Add($block)
+        foreach ($line in $cmdRes.Lines) {
+            if ($line -match '^\s*(?:Name|이름)\s*:\s*(.+)$') {
+                $block = @{ Name = $matches[1].Trim() }
+                $blocks.Add($block)
+            } elseif ($line -match '^\s*GUID\s*:\s*\{?([0-9a-fA-F-]+)\}?\s*$') {
+                if ($block.Guid) { $block = @{}; $blocks.Add($block) }
+                $block.Guid = $matches[1]
+            } elseif ($line -match '^\s*(?:State|상태)\s*:\s*(.+)$') {
+                $block.State = $matches[1].Trim()
+            } elseif ($line -match '^\s*SSID\s*:\s*(.+)$') {
+                $block.SSID = $matches[1].Trim()
+            } elseif ($line -match '^\s*(?:AP\s+)?BSSID\s*:\s*(.+)$') {
+                $block.BSSID = $matches[1].Trim()
             }
         }
-
-        $stateConnected = ($curState -match '(?i)^connected$|^연결됨$')
-        $isConn = $stateConnected -or (($Nic.Status -eq 'Up') -and (-not [string]::IsNullOrWhiteSpace($curSsid)) -and (-not [string]::IsNullOrWhiteSpace($curBssid)))
-        $result.Connected = $isConn
-        $result.SSID      = $curSsid
-        $result.BSSID     = $curBssid
-        $result.State     = $curState
+        $selected = @($blocks | Where-Object { $targetGuid -and $_.Guid -eq $targetGuid })[0]
+        if (-not $selected) {
+            $selected = @($blocks | Where-Object { -not $_.Guid -and $Nic.Name -and $_.Name -eq $Nic.Name })[0]
+        }
+        if ($selected) {
+            $result.SSID = [string]$selected.SSID
+            $result.BSSID = [string]$selected.BSSID
+            $result.State = [string]$selected.State
+            $result.Connected = $result.State -in 'connected', '연결됨' -or
+                ($result.State -notin 'disconnected', '연결 끊김' -and $Nic.Status -eq 'Up' -and
+                    $result.SSID -and $result.BSSID)
+        }
     } catch { Write-Verbose $_.Exception.Message }
     return $result
 }
@@ -288,6 +286,8 @@ function Invoke-AsanWifiPreparation {
     Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
 
     $WifiNic = Initialize-AsanWifiAdapter -WifiNic $WifiNic
+    if (-not $WifiNic) { Write-Warning '무선 어댑터를 다시 찾을 수 없습니다.'; return $false }
+    $wifiIndex = $WifiNic.ifIndex
 
     $preWifi = Get-WifiConnectionInfo -Nic $WifiNic
     if ($preWifi.Connected -and ($preWifi.SSID -ieq $TargetWifiSSID)) {
@@ -306,7 +306,7 @@ function Invoke-AsanWifiPreparation {
         Write-Host '  [경고] 지정된 드라이버/wifi 폴더 내에서 자동설정.exe를 자동으로 찾지 못했습니다.' -ForegroundColor Red
         Write-Host '         (예상 경로: C:\Users\admin\드라이버(win10x64)\wifi\자동설정.exe)' -ForegroundColor Gray
         $manualExe = ([string](Read-Host '  자동설정.exe 전체 경로를 직접 입력하거나, 이미 설치됐으면 Enter로 건너뛰세요')).Trim().Trim('"')
-        if ($manualExe -and (Test-Path -LiteralPath $manualExe)) {
+        if ($manualExe -and [IO.Path]::GetFileName($manualExe) -eq '자동설정.exe' -and [IO.File]::Exists($manualExe)) {
             $setupExe = $manualExe
         }
     }
@@ -340,7 +340,7 @@ function Invoke-AsanWifiPreparation {
 
     while ($true) {
         Start-Sleep -Seconds 2
-        $WifiNic = Get-AsanNetAdapter -InterfaceIndex $WifiNic.ifIndex
+        $WifiNic = Get-AsanNetAdapter -InterfaceIndex $wifiIndex
         $wInfo   = Get-WifiConnectionInfo -Nic $WifiNic
 
         if ($wInfo.Connected -and ($wInfo.SSID -ieq $TargetWifiSSID)) {

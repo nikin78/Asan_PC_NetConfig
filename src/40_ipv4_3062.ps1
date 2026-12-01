@@ -35,11 +35,19 @@ function Reset-WiredAdapter {
     if (-not $PSCmdlet.ShouldProcess($Nic.Name, 'Restart wired adapter')) { return $false }
     Write-Host "  유선 어댑터 [$($Nic.Name)] 재시작 중..." -ForegroundColor Yellow
     try {
-        Set-AsanAdapterEnabled -Nic $Nic -Enabled $false -Confirm:$false
         try {
+            Set-AsanAdapterEnabled -Nic $Nic -Enabled $false -Confirm:$false
             Start-Sleep -Milliseconds 1500
         } finally {
-            Set-AsanAdapterEnabled -Nic $Nic -Enabled $true -Confirm:$false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try {
+                    Set-AsanAdapterEnabled -Nic $Nic -Enabled $true -Confirm:$false
+                    break
+                } catch {
+                    if ($attempt -eq 3) { throw }
+                    Start-Sleep -Milliseconds 500
+                }
+            }
         }
         return $true
     } catch {
@@ -131,7 +139,8 @@ function Set-AsanStaticIPv4 {
 
     $ifIdx   = [int]$Nic.ifIndex
     $nicName = [string]$Nic.Name
-    if ($ifIdx -le 0 -or -not (Test-ValidIPv4 -Ip $TargetIp) -or -not (Test-ValidIPv4 -Ip $TargetGw)) {
+    if ($ifIdx -le 0 -or $TargetIp -eq '0.0.0.0' -or $TargetGw -eq '0.0.0.0' -or
+        -not (Test-ValidIPv4 -Ip $TargetIp) -or -not (Test-ValidIPv4 -Ip $TargetGw)) {
         Write-Warning '어댑터 인덱스, IPv4 주소 또는 게이트웨이가 올바르지 않습니다.'
         if ($Detailed) { return [pscustomobject]@{ Status = 'Failed' } }
         return $false

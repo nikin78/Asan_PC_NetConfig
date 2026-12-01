@@ -513,8 +513,8 @@ function Add-AsanUiRestoreTab {
     $ui.Lookup = New-AsanUiInput
     $ui.Lookup.AccessibleName = '구 관리번호 또는 IP 주소'
     $ui.Lookup.Add_KeyDown({
-        $ev = $args[1]
-        if ($ev.KeyCode -eq 'Enter' -and $script:AsanGui.MatchAsset.Enabled) {
+        param($src, $ev)
+        if ($ev.KeyCode -eq 'Enter' -and $src.Enabled -and $script:AsanGui.MatchAsset.Enabled) {
             $ev.SuppressKeyPress = $true
             $script:AsanGui.MatchAsset.PerformClick()
         }
@@ -753,18 +753,24 @@ function New-AsanGuiForm {
             $src.Stop()
             Update-AsanUiSearch
         })
-        $form.Add_KeyDown({ $ev = $args[1]; Invoke-AsanUiShortcut $ev })
+        $form.Add_KeyDown({
+            param($src, $ev)
+            if ($src -eq $script:AsanGui.Form) { Invoke-AsanUiShortcut $ev }
+        })
         $form.Add_Resize({ Update-AsanUiLogLayout })
         $form.Add_FormClosing({
-            $ev = $args[1]
-            if ($script:AsanGui.Active) {
+            param($src, $ev)
+            if ($src -eq $script:AsanGui.Form -and $script:AsanGui.Active) {
                 $ev.Cancel = $true
                 Set-AsanUiStatus '현재 작업이 끝나면 창을 닫을 수 있습니다.'
             }
         })
         $form.Add_FormClosed({
-            $script:AsanGui.TaskTimer.Stop()
-            $script:AsanGui.FilterTimer.Stop()
+            param($src)
+            if ($src -eq $script:AsanGui.Form) {
+                $script:AsanGui.TaskTimer.Stop()
+                $script:AsanGui.FilterTimer.Stop()
+            }
         })
         Register-AsanUiDisabledTip $form
         Sync-AsanUiAction

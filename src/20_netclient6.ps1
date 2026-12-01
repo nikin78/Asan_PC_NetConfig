@@ -119,32 +119,52 @@ function Get-NetClient6Info {
     foreach ($key in $fields.Keys) { $info[$key] = '' }
 
     $started = $null
-    $processes = @(Get-Process -Name n6clientui -ErrorAction SilentlyContinue)
-    $exe = 'C:\Program Files (x86)\NetClient6\n6clientui.exe'
+    $processes = @()
     try {
-        if ($processes.Count -eq 0 -and -not [IO.File]::Exists($exe)) { return [pscustomobject]$info }
+        $current = [Diagnostics.Process]::GetCurrentProcess()
+        try { $sessionId = $current.SessionId } finally { $current.Dispose() }
+        $processes = @(Get-Process -Name n6clientui -ErrorAction SilentlyContinue)
+        $localProcesses = @(foreach ($process in $processes) {
+            try { if ($process.SessionId -eq $sessionId) { $process } }
+            catch { Write-Verbose $_.Exception.Message }
+        })
+        if ($localProcesses.Count -eq 0) {
+            $exe = @(foreach ($folder in ${env:ProgramFiles(x86)}, $env:ProgramFiles) {
+                if ($folder) {
+                    $path = Join-Path $folder 'NetClient6\n6clientui.exe'
+                    if ([IO.File]::Exists($path)) { $path }
+                }
+            })[0]
+            if (-not $exe) { return [pscustomobject]$info }
+        }
         Initialize-Nc6Win32Probe
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        if ($processes.Count -eq 0) {
+        if ($localProcesses.Count -eq 0) {
             $started = Start-Process -FilePath $exe -PassThru -ErrorAction Stop
-            $processes = @($started)
+            $localProcesses = @($started)
+            $processes += $started
         }
+        $bestScore = 0
         do {
-            foreach ($process in $processes) {
+            foreach ($process in $localProcesses) {
                 $remaining = 5000 - $clock.ElapsedMilliseconds
                 if ($remaining -le 0) { break }
-                $process.Refresh()
-                if ($process.HasExited -or $process.MainWindowHandle -eq [IntPtr]::Zero) { continue }
-                $values = [Nc6Win32Probe]::ReadControls($process.MainWindowHandle, [int[]]@($fields.Values), [int]$remaining)
+                try {
+                    $process.Refresh()
+                    if ($process.HasExited -or $process.MainWindowHandle -eq [IntPtr]::Zero) { continue }
+                    $values = [Nc6Win32Probe]::ReadControls($process.MainWindowHandle, [int[]]@($fields.Values), [int]$remaining)
+                } catch { Write-Verbose $_.Exception.Message; continue }
+                $score = @($values.Values | Where-Object { $_ }).Count
+                if ($values.ContainsKey(1070) -and $values[1070]) { $score += $fields.Count }
+                if ($values.ContainsKey(1050) -and $values[1050]) { $score += $fields.Count }
+                if ($score -le $bestScore) { continue }
+                $bestScore = $score
                 foreach ($key in $fields.Keys) {
-                    if ($values.ContainsKey($fields[$key]) -and $values[$fields[$key]]) {
-                        $info[$key] = $values[$fields[$key]]
-                    }
+                    $info[$key] = if ($values.ContainsKey($fields[$key])) { $values[$fields[$key]] } else { '' }
                 }
-                if ($info.NetClientAssetId -or $info.NetClientEmpId) { break }
             }
             $remaining = 5000 - $clock.ElapsedMilliseconds
-            if (-not $started -or $started.HasExited -or $info.NetClientAssetId -or $info.NetClientEmpId -or $remaining -le 0) { break }
+            if (-not $started -or $started.HasExited -or ($info.NetClientAssetId -and $info.NetClientEmpId) -or $remaining -le 0) { break }
             Start-Sleep -Milliseconds ([int][Math]::Min(150, $remaining))
         } while ($clock.ElapsedMilliseconds -lt 5000)
     } catch {
