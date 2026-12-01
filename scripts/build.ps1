@@ -33,6 +33,7 @@ if (-not (Test-Path -LiteralPath $launcherPath)) {
 
 $moduleOrder = @(
     '00_config.ps1',
+    '01_storage.ps1',
     '10_db_engine.ps1',
     '20_netclient6.ps1',
     '30_network_wifi.ps1',
@@ -50,6 +51,13 @@ function ConvertTo-CrLf {
     $t = $t -replace "`r`n", "`n"
     $t = $t -replace "`r", "`n"
     return ($t -replace "`n", "`r`n")
+}
+
+function Read-PayloadSource {
+    param([string]$Path)
+    $text = ConvertTo-CrLf -Text ([IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8))
+    # Analyzer-only attributes must not introduce a param block into merged code.
+    $text -replace '\A(?:\[Diagnostics\.CodeAnalysis\.SuppressMessageAttribute\([^\r\n]+\)\]\r\n)+param\(\)\r\n', ''
 }
 
 function Get-PsCodeText {
@@ -126,11 +134,7 @@ foreach ($mod in $moduleOrder) {
     if (-not (Test-Path -LiteralPath $modPath)) {
         throw "Required module file not found: $modPath"
     }
-    $modText = ConvertTo-CrLf -Text ([IO.File]::ReadAllText($modPath, [Text.Encoding]::UTF8))
-    # Script-level analyzer attributes are only needed when analyzing individual modules.
-    if ($modText.StartsWith('[Diagnostics.CodeAnalysis.SuppressMessageAttribute(')) {
-        $modText = $modText -replace '\A(?:\[Diagnostics\.CodeAnalysis\.SuppressMessageAttribute\([^\r\n]+\)\]\r\n)+param\(\)\r\n', ''
-    }
+    $modText = Read-PayloadSource -Path $modPath
     if ($mod -eq '00_config.ps1') { $configText = $modText }
     [void]$psBuilder.AppendLine($modText.TrimEnd())
     [void]$psBuilder.AppendLine('')
@@ -145,14 +149,16 @@ if (Test-Path -LiteralPath $versionPath) {
     }
     $expectedVersion = [regex]::Escape('v' + $version.Trim())
     $configVersions = [regex]::Matches($configText, '(?m)^\s*\$script:AppVersion\s*=.*$')
-    $startupLogs = [regex]::Matches($launcherRaw, '(?m)^echo \[Asan_PC_NetConfig [^\r\n]*Startup\]')
+    $startupLogs = [regex]::Matches($launcherRaw, '(?m)^set "ASAN_STARTUP_BANNER=\[Asan_PC_NetConfig [^\r\n]*Startup\]"')
     if ($configVersions.Count -ne 1 -or $configVersions[0].Value -cnotmatch "^\s*\`$script:AppVersion\s*=\s*'$expectedVersion'\s*$" -or
-        $startupLogs.Count -ne 1 -or $startupLogs[0].Value -cnotmatch "^echo \[Asan_PC_NetConfig $expectedVersion Startup\]$") {
+        $startupLogs.Count -ne 1 -or $startupLogs[0].Value -cnotmatch ('^set "ASAN_STARTUP_BANNER=\[Asan_PC_NetConfig {0} Startup\]"$' -f $expectedVersion)) {
         throw 'VERSION, AppVersion and the launcher startup log must match.'
     }
 }
 
 $psPayload = $psBuilder.ToString()
+$bootstrap = (Read-PayloadSource (Join-Path $srcDir '01_storage.ps1')).TrimEnd() + [Environment]::NewLine +
+    (Read-PayloadSource (Join-Path $srcDir 'launcher_bootstrap.ps1')).Trim()
 
 # Official PowerShell 5.1 AST syntax check
 $parseTokens = $null
@@ -164,6 +170,9 @@ if ($parseErrors -and $parseErrors.Count -gt 0) {
     }
     throw "Build aborted: $($parseErrors.Count) PowerShell syntax error(s) found."
 }
+
+[void][System.Management.Automation.Language.Parser]::ParseInput($bootstrap, [ref]$parseTokens, [ref]$parseErrors)
+if ($parseErrors) { throw "Invalid launcher bootstrap: $($parseErrors -join [Environment]::NewLine)" }
 
 # PowerShell 5.1 forbidden pattern checks
 if ($psPayload -match 'New-Object\s+\S+\(') {
@@ -184,12 +193,15 @@ if ($bDiff -ne 0 -or $pDiff -ne 0 -or $kDiff -ne 0) {
 # ============================================================================
 # 3. Assemble Section 1 + Section 2 + Optional Section 3 (GZip+Base64 DB)
 # ============================================================================
+$markerBootstrap = '##__BOOTSTRAP_'+'ENTRY__'
 $markerPs = '##__POWERSHELL_' + 'PAYLOAD__'
 $markerDb = '##__EMBEDDED_' + 'ASSET_DB__'
 
 $finalBuilder = New-Object System.Text.StringBuilder
 [void]$finalBuilder.Append($launcherRaw.TrimEnd())
-[void]$finalBuilder.Append("`r`n`r`n$markerPs`r`n")
+[void]$finalBuilder.Append("`r`n`r`n$markerBootstrap`r`n")
+[void]$finalBuilder.Append($bootstrap)
+[void]$finalBuilder.Append("`r`n$markerPs`r`n")
 [void]$finalBuilder.Append($psPayload.TrimEnd())
 [void]$finalBuilder.Append("`r`n")
 

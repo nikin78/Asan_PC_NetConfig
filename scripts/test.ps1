@@ -16,7 +16,7 @@ function Assert-Equal {
     Write-Host "[PASS] $Name"
 }
 
-foreach ($module in '00_config.ps1', '10_db_engine.ps1', '20_netclient6.ps1', '30_network_wifi.ps1', '40_ipv4_3062.ps1') {
+foreach ($module in '00_config.ps1', '01_storage.ps1', '10_db_engine.ps1', '20_netclient6.ps1', '30_network_wifi.ps1', '40_ipv4_3062.ps1') {
     $source = [IO.File]::ReadAllText((Join-Path $root "src\$module"), [Text.Encoding]::UTF8)
     . ([scriptblock]::Create($source))
 }
@@ -52,15 +52,143 @@ $launcher = [Text.Encoding]::ASCII.GetString($launcherBytes)
 Assert-Equal ($launcher -notmatch '(?<!\r)\n|\r(?!\n)') $true 'Launcher uses CRLF'
 Assert-Equal ($launcher -notmatch '[\^|]|(?im)^\s*rem\b.*(?:[&]|\.csv)') $true 'Launcher avoids forbidden metacharacters'
 $appVersionPattern = [regex]::Escape($AppVersion)
-Assert-Equal @([regex]::Matches($launcher, "(?m)^echo \[Asan_PC_NetConfig $appVersionPattern Startup\]")).Count 1 'Launcher startup version matches VERSION'
-foreach ($parts in @(@('##__POWERSHELL_', 'PAYLOAD__'), @('##__EMBEDDED_', 'ASSET_DB__'))) {
+Assert-Equal @([regex]::Matches($launcher, ('(?m)^set "ASAN_STARTUP_BANNER=\[Asan_PC_NetConfig {0} Startup\]"' -f $appVersionPattern))).Count 1 'Launcher startup version matches VERSION'
+foreach ($parts in @(@('##__BOOTSTRAP_', 'ENTRY__'), @('##__POWERSHELL_', 'PAYLOAD__'), @('##__EMBEDDED_', 'ASSET_DB__'))) {
     $splitMarker = "'" + $parts[0] + "'+'" + $parts[1] + "'"
-    Assert-Equal ($launcher.Contains($splitMarker) -and -not $launcher.Contains(($parts -join ''))) $true "Launcher splits $($parts[1]) marker"
+    $markerSource = if ($parts[1] -eq 'ASSET_DB__') {
+        [IO.File]::ReadAllText((Join-Path $root 'src\launcher_bootstrap.ps1'))
+    } else { $launcher }
+    Assert-Equal ($markerSource.Contains($splitMarker) -and -not $markerSource.Contains(($parts -join ''))) $true "Launcher splits $($parts[1]) marker"
 }
-Assert-Equal ($launcher.Contains('__INLINE__ %ASAN_APP_ARGS%') -and $launcher.Contains("' __ELEVATED__ ' + " + '$env:ASAN_APP_ARGS') -and
-    $launcher.Contains('-File "%PSTEMP%" %ASAN_APP_ARGS%')) $true 'Launcher forwards --cli through both elevation branches'
-Assert-Equal ($launcher -match '(?s)goto STAGED_ENTRY\s+mkdir "%STAGE_DIR%" >nul 2>&1\s+if errorlevel 1 \(.*?exit /b 1\s+\).*?copy /y' -and
-    $launcher -match '(?s):STARTUP_FAILED\r\n.*?rmdir /s /q "%STAGE_DIR%".*?:STAGED_ENTRY\r\n') $true 'Launcher reserves the fixed stage before writing and cleans up startup failures'
+function Read-LauncherProbeResult {
+    param([Diagnostics.Process]$Process)
+    $Process.StandardInput.Close()
+    $stdout = $Process.StandardOutput.ReadToEndAsync()
+    $stderr = $Process.StandardError.ReadToEndAsync()
+    if (-not $Process.WaitForExit(30000)) { throw 'Launcher fixture timed out.' }
+    $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
+}
+
+function Test-AsanLauncherSession {
+    param()
+    $fixture = Join-Path $PSScriptRoot ('launcher-test-' + [guid]::NewGuid().ToString('N'))
+    $fixture = [IO.Path]::GetFullPath($fixture)
+    if ([IO.Path]::GetDirectoryName($fixture) -ine $PSScriptRoot) { throw 'Fixture must be within the workspace.' }
+    $fixtureSrc = Join-Path $fixture 'src'
+    $stage = Join-Path $fixture 'fallback\sessions'
+    $unavailable = Join-Path $fixture 'blocked'
+    $sourceDir = Join-Path $fixture '새 폴더 (바탕화면) & !'
+    $batch = Join-Path $sourceDir 'Asan NetConfig (테스트) & !.bat'
+    $active = Join-Path $stage ('run_' + [guid]::NewGuid().ToString('N'))
+    $stale = Join-Path $stage ('run_' + [guid]::NewGuid().ToString('N'))
+    $linked = Join-Path $stage ('run_' + [guid]::NewGuid().ToString('N'))
+    $junction = Join-Path $linked 'junction'
+    $lease = $process = $null
+    $utf8 = [Text.UTF8Encoding]::new($true)
+    try {
+        [void][IO.Directory]::CreateDirectory($fixtureSrc)
+        [void][IO.Directory]::CreateDirectory($sourceDir)
+        foreach ($source in Get-ChildItem -LiteralPath (Join-Path $root 'src') -File) {
+            [IO.File]::Copy($source.FullName, (Join-Path $fixtureSrc $source.Name))
+        }
+        [IO.File]::Copy((Join-Path $root 'VERSION'), (Join-Path $fixture 'VERSION'))
+        [IO.File]::WriteAllText($unavailable, 'not a directory')
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $aclText = "O:$($sid)D:P(A;OICI;FA;;;$sid)"
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetSecurityDescriptorSddlForm($aclText)
+        [void][IO.Directory]::CreateDirectory($stage, $acl)
+        [void][IO.Directory]::CreateDirectory($active)
+        [void][IO.Directory]::CreateDirectory($stale)
+        [void][IO.Directory]::CreateDirectory($linked)
+        [void](New-Item -ItemType Junction -Path $junction -Target $sourceDir)
+        [IO.File]::WriteAllText((Join-Path $stale 'payload.ps1'), 'stale session')
+        $lease = [IO.File]::Open((Join-Path $active 'session.lock'), 'CreateNew', 'ReadWrite', 'None')
+
+        # The fixture uses the actual batch header and staging functions. Replace only
+        # privileged dispatch and the application entry point before building it.
+        $bootstrapPath = Join-Path $fixtureSrc 'launcher_bootstrap.ps1'
+        $bootstrap = [IO.File]::ReadAllText($bootstrapPath)
+        $fixtureDispatch = @'
+$security = [Security.AccessControl.DirectorySecurity]::new()
+$security.SetSecurityDescriptorSddlForm($env:ASAN_TEST_ACL)
+$roots = $env:ASAN_TEST_BLOCKED, $env:ASAN_TEST_STAGE
+$global:LASTEXITCODE = Invoke-AsanSession -OriginalPath $env:ASAN_LAUNCH_SOURCE -Roots $roots -Security $security -Cli:($env:ASAN_LAUNCH_CLI -ceq '--cli')
+'@
+        $bootstrap = $bootstrap.Replace('$global:LASTEXITCODE = Invoke-AsanLauncher', ($fixtureDispatch -replace '\r?\n',[Environment]::NewLine))
+        [IO.File]::WriteAllText($bootstrapPath, $bootstrap, $utf8)
+        $entry = @'
+if ($args.Count -ne 1 -or $args[0] -cne '--cli') { throw 'CLI argument was not forwarded.' }
+if ($OriginalSelfPath -cne $env:ASAN_TEST_SOURCE -or $OriginalLaunchDir -cne [IO.Path]::GetDirectoryName($env:ASAN_TEST_SOURCE)) {
+    throw "Unexpected original file or folder: $OriginalSelfPath"
+}
+if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'STA is required.' }
+if ([IO.Path]::GetDirectoryName($StageDir) -cne $env:ASAN_TEST_STAGE -or -not [IO.File]::Exists($SelfBatPath) -or
+    -not [IO.File]::Exists($PSCommandPath)) { throw 'Payload was not extracted into the local staging session.' }
+if ([IO.Directory]::Exists($env:ASAN_TEST_STALE)) { throw 'Stale session was not removed before startup.' }
+if (-not [IO.Directory]::Exists($env:ASAN_TEST_ACTIVE)) { throw 'Active session was removed.' }
+Set-Location -LiteralPath $StageDir
+[IO.Directory]::SetCurrentDirectory($StageDir)
+if ($env:ASAN_TEST_FAIL -eq '1') { throw 'Intentional fixture startup failure.' }
+[Console]::WriteLine('ASAN_LAUNCH_PROBE_OK')
+exit 0
+'@
+        [IO.File]::WriteAllText((Join-Path $fixtureSrc '70_entry.ps1'), $entry, $utf8)
+        & (Join-Path $PSScriptRoot 'build.ps1') -ProjectRoot $fixture -OutputPath $batch
+        [IO.File]::SetAttributes($batch, [IO.FileAttributes]::ReadOnly)
+
+        $psi = [Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $psi.Arguments = '/d /c ""' + $batch + '" --cli"'
+        $psi.WorkingDirectory = $fixture
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+        $psi.EnvironmentVariables['TEMP'] = $fixture
+        $psi.EnvironmentVariables['TMP'] = $fixture
+        $psi.EnvironmentVariables['ASAN_TEST_ACL'] = $aclText
+        $psi.EnvironmentVariables['ASAN_TEST_BLOCKED'] = (Join-Path $unavailable 'sessions')
+        $psi.EnvironmentVariables['ASAN_TEST_STAGE'] = $stage
+        $psi.EnvironmentVariables['ASAN_TEST_SOURCE'] = $batch
+        $psi.EnvironmentVariables['ASAN_TEST_STALE'] = $stale
+        $psi.EnvironmentVariables['ASAN_TEST_ACTIVE'] = $active
+        $psi.EnvironmentVariables['ASAN_TEST_FAIL'] = '0'
+        $process = [Diagnostics.Process]::Start($psi)
+        $output = Read-LauncherProbeResult $process
+        if ($process.ExitCode -ne 0 -or $output -notmatch 'ASAN_LAUNCH_PROBE_OK') { throw "Launcher fixture failed: $output" }
+        Assert-Equal $process.ExitCode 0 'Built batch starts on a Korean path with spaces, parentheses, ampersand and exclamation'
+        Assert-Equal ($output -match 'Staging unavailable') $true 'Primary staging failure uses a safe local fallback'
+        Assert-Equal ($output -match 'ASAN_LAUNCH_PROBE_OK') $true 'Payload extraction preserves CLI, STA and exact original paths'
+        Assert-Equal ([IO.Directory]::Exists($stale)) $false 'Unlocked stale session is cleaned before launch'
+        Assert-Equal ([IO.File]::Exists((Join-Path $active 'session.lock'))) $true 'Active session lease is preserved'
+        Assert-Equal (([IO.File]::GetAttributes($junction) -band [IO.FileAttributes]::ReparsePoint) -ne 0) $true 'Stale session junction is never followed'
+        Assert-Equal @([IO.Directory]::EnumerateDirectories($stage)).Count 2 'Current session is deleted after leaving its working directory'
+        Assert-Equal ([IO.File]::GetAttributes($batch)) ([IO.FileAttributes]::ReadOnly) 'Read-only batch source attributes are preserved'
+
+        $process.Dispose()
+        $process = $null
+        $psi.EnvironmentVariables['ASAN_TEST_FAIL'] = '1'
+        $process = [Diagnostics.Process]::Start($psi)
+        $output = Read-LauncherProbeResult $process
+        Assert-Equal $process.ExitCode 1 'Startup exception propagates a nonzero exit code'
+        Assert-Equal ($output -match 'run staged PowerShell payload; original=' -and $output -match 'Intentional fixture startup failure') $true 'Startup error identifies its phase and cause'
+        Assert-Equal @([IO.Directory]::EnumerateDirectories($stage)).Count 2 'Failed startup also removes its own session'
+    } finally {
+        $probeFinished = -not $process -or $process.HasExited
+        if ($process) { $process.Dispose() }
+        if ($lease) { $lease.Dispose() }
+        if (-not $probeFinished) { throw "Launcher fixture is still running. Retained safely: $fixture" }
+        if ([IO.File]::Exists($batch)) { [IO.File]::SetAttributes($batch, [IO.FileAttributes]::Normal) }
+        if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
+        if ([IO.Directory]::Exists($fixture)) { [IO.Directory]::Delete($fixture, $true) }
+    }
+}
+
+Test-AsanLauncherSession
 
 & {
     function Test-Path {
@@ -97,7 +225,7 @@ Assert-Equal ($launcher -match '(?s)goto STAGED_ENTRY\s+mkdir "%STAGE_DIR%" >nul
     $entryTokens = $entryErrors = $null
     $entryAst = [Management.Automation.Language.Parser]::ParseInput($entryText, [ref]$entryTokens, [ref]$entryErrors)
     if ($entryErrors) { throw ($entryErrors -join [Environment]::NewLine) }
-    $entryBody = $entryText.Substring($entryAst.EndBlock.Statements[0].Extent.StartOffset)
+    $entryBody = $entryText.Substring($entryAst.EndBlock.Statements[0].Extent.StartOffset) -replace '(?m)^exit 0\r?$', ''
     $entryPoint = [scriptblock]::Create($stubs.ToString() + [Environment]::NewLine + $entryBody)
     $script:simulateGuiFailure = $false
     & $entryPoint

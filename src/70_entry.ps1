@@ -20,7 +20,7 @@ try {
     if ($runConsole) { Start-AsanConsole }
 } catch {
     Write-Host "작업 종료 · $($_.Exception.Message)" -ForegroundColor Red
-    [void](([string](Read-Host 'Enter를 누르면 종료됩니다')).Trim())
     exit 1
 }
 if ($script:AsanRebootRequested) { exit 10 }
+exit 0

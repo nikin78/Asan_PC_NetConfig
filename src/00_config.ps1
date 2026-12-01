@@ -24,21 +24,11 @@ $script:OldAssetRegex   = '^C\d{6}([A-Z][A-Z0-9])$'
 $script:NewAssetRegex   = '^C\d{6}([A-Z]\d)$'
 $script:RawAssetRegex   = '^C\d{6}[A-Z]\d_?$'
 
-# 스테이징 및 원본 실행 경로 복원
-$script:StageDir = ([string]$env:ASAN_STAGE_DIR).TrimEnd('\')
-$script:SelfBatPath = ([string]$env:ASAN_SELF_PATH).Trim()
-
-$script:OriginalLaunchDir = ''
-$origDirFile = if ($StageDir) { Join-Path $StageDir 'orig_dir.txt' } else { '' }
-if ($origDirFile -and (Test-Path -LiteralPath $origDirFile)) {
-    $script:OriginalLaunchDir = ([IO.File]::ReadAllText($origDirFile, [Text.Encoding]::UTF8)).Trim().TrimEnd('\')
-}
-
-$script:OriginalSelfPath = ''
-$origSelfFile = if ($StageDir) { Join-Path $StageDir 'orig_self.txt' } else { '' }
-if ($origSelfFile -and (Test-Path -LiteralPath $origSelfFile)) {
-    $script:OriginalSelfPath = ([IO.File]::ReadAllText($origSelfFile, [Text.Encoding]::UTF8)).Trim()
-}
+# Staging and original file paths are supplied by the bootstrap in the same process.
+$script:StageDir = [string]$env:ASAN_STAGE_DIR
+$script:SelfBatPath = [string]$env:ASAN_SELF_PATH
+$script:OriginalSelfPath = [string]$env:ASAN_ORIGINAL_SELF_PATH
+$script:OriginalLaunchDir = if ($OriginalSelfPath) { [IO.Path]::GetDirectoryName($OriginalSelfPath) } else { '' }
 
 # 블루투스 / 가상 / VPN / 터널 어댑터 강력 제외 패턴
 $script:ExcludedNicPattern = '(?i)Bluetooth|블루투스|Personal Area Network|BTH\\|Loopback|vEthernet|VMware|VirtualBox|Hyper-V|Virtual|Wi-Fi Direct|TAP-Windows|Wintun|WireGuard|OpenVPN|VPN|WAN Miniport|Teredo|ISATAP|6to4|Npcap|Cisco AnyConnect|Fortinet|Pulse|Juniper|Check Point|Mobile Broadband|WWAN|RNDIS'

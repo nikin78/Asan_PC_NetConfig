@@ -5,7 +5,7 @@ param([string]$ScreenshotDirectory = '')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = Split-Path -Parent $PSScriptRoot
-foreach ($module in '00_config','10_db_engine','20_netclient6','30_network_wifi','40_ipv4_3062','50_workflows','60_gui_winforms','61_gui_actions') {
+foreach ($module in '00_config','01_storage','10_db_engine','20_netclient6','30_network_wifi','40_ipv4_3062','50_workflows','60_gui_winforms','61_gui_actions') {
     $source = [IO.File]::ReadAllText((Join-Path $root "src\$module.ps1"),[Text.Encoding]::UTF8)
     . ([scriptblock]::Create($source))
 }
