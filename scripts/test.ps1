@@ -54,6 +54,7 @@ Assert-Equal (Test-AsanAssetName 'C149802H3').Category 'DISPOSAL' 'C14 H3'
 $versionBytes = [IO.File]::ReadAllBytes((Join-Path $root 'VERSION'))
 $version = [Text.Encoding]::ASCII.GetString($versionBytes)
 Assert-Equal ($version -cmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\r?\n)?\z') $true 'VERSION is ASCII SemVer'
+Assert-Equal $version.Trim() '0.9.0' 'VERSION matches the release version'
 Assert-Equal $AppVersion ('v' + $version.Trim()) 'AppVersion matches VERSION'
 $readme = [IO.File]::ReadAllText((Join-Path $root 'README.md'), [Text.Encoding]::UTF8)
 Assert-Equal ($readme.Contains("**현재 버전 $AppVersion**")) $true 'README matches VERSION'

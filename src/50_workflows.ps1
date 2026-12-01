@@ -580,7 +580,7 @@ function Invoke-NetConfigRestore {
             Write-Host '  ========================================================================' -ForegroundColor Red
         } elseif ($isWifiMode) {
             Write-Host ''
-            Write-Host '  [무선 모드 안내] 적용 시작 시 wifi\자동설정.exe 실행 -> [ASAN] 연결 확인 후 IP를 복원합니다.' -ForegroundColor Magenta
+            Write-Host "  [무선 모드 안내] 적용 시작 시 wifi\자동설정.exe 실행 후 [$TargetWifiSSID] 연결을 확인하고 IP를 복원합니다." -ForegroundColor Magenta
         }
 
         Write-Host ''

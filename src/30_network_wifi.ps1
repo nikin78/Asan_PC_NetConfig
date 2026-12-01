@@ -273,8 +273,8 @@ function Invoke-AsanWifiPreparation {
     Write-Host '  복원 대상이 [무선(Wi-Fi)] 연결로 감지되었습니다.' -ForegroundColor Yellow
     Write-Host '  고정 IP를 복원하기 전에 아래 순서대로 아산병원 무선망 연결을 완료해야 합니다:' -ForegroundColor White
     Write-Host '   1) wifi\자동설정.exe 실행 (아산병원 무선 인증 프로파일/필수 프로그램 설치)' -ForegroundColor Cyan
-    Write-Host '   2) Wi-Fi 목록에서 [ASAN] 선택 (※ 게스트/ASAN_Guest 아님!) -> 병원 사번/비번 입력' -ForegroundColor Green
-    Write-Host '   3) [ASAN] 정상 연결 확인 완료 후 자동으로 고정 IPv4/DNS 복원 진행' -ForegroundColor Yellow
+    Write-Host "   2) Wi-Fi 목록에서 [$TargetWifiSSID] 선택 후 병원 사번과 비밀번호 입력" -ForegroundColor Green
+    Write-Host "   3) [$TargetWifiSSID] 정상 연결 확인 후 자동으로 고정 IPv4/DNS 복원 진행" -ForegroundColor Yellow
     Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
 
     $WifiNic = Initialize-AsanWifiAdapter -WifiNic $WifiNic
@@ -314,7 +314,7 @@ function Invoke-AsanWifiPreparation {
     }
 
     Write-Host ''
-    Write-Host '  [Wi-Fi 2단계] [ASAN] 와이파이 접속을 시도합니다...' -ForegroundColor Yellow
+    Write-Host "  [Wi-Fi 2단계] [$TargetWifiSSID] 와이파이 접속을 시도합니다..." -ForegroundColor Yellow
     $nicName = if ($WifiNic) { [string]$WifiNic.Name } else { 'Wi-Fi' }
 
     $profRes = Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments 'wlan show profiles'
@@ -325,7 +325,7 @@ function Invoke-AsanWifiPreparation {
 
     Write-Host ''
     Write-Host '  ========================================================================' -ForegroundColor Magenta
-    Write-Host '   [사용자 입력 대기] Wi-Fi 목록에서 [ASAN] (게스트 아님!)을 선택하고,' -ForegroundColor Yellow
+    Write-Host "   [사용자 입력 대기] Wi-Fi 목록에서 [$TargetWifiSSID]을 선택하고," -ForegroundColor Yellow
     Write-Host '   새로 뜨는 로그인 창에 [병원 사번 / 비밀번호]를 입력해 연결을 완료하세요.' -ForegroundColor White
     Write-Host '  ========================================================================' -ForegroundColor Magenta
 
@@ -345,7 +345,7 @@ function Invoke-AsanWifiPreparation {
         Write-Host ''
         if ($wInfo.Connected -and $wInfo.SSID) {
             Write-Host "  [경고!] 현재 [$TargetWifiSSID] 이(가) 아닌 다른 Wi-Fi [$($wInfo.SSID)] 에 연결되어 있습니다!" -ForegroundColor Red
-            Write-Host '          게스트망이 아닌 반드시 정식 [ASAN] 와이파이에 연결해 주세요.' -ForegroundColor Yellow
+            Write-Host "          승인된 [$TargetWifiSSID] 와이파이에 연결해 주세요." -ForegroundColor Yellow
         } else {
             Write-Host "  [대기 중] 아직 [$TargetWifiSSID] 와이파이에 연결되지 않았습니다. (링크: $($WifiNic.Status) / WLAN: $($wInfo.State))" -ForegroundColor Yellow
         }
