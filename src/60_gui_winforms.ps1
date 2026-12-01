@@ -16,11 +16,40 @@ public static class AsanDesktopDpi
 {
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetConsoleWindow();
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hwnd, int command);
 }
 '@
     }
     [void][AsanDesktopDpi]::SetProcessDPIAware()
     [Windows.Forms.Application]::EnableVisualStyles()
+}
+
+function Hide-AsanGuiConsole {
+    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return }
+    $window = [AsanDesktopDpi]::GetConsoleWindow()
+    if ($window -ne [IntPtr]::Zero -and [AsanDesktopDpi]::ShowWindow($window, 0)) { $window }
+}
+
+function Show-AsanGuiConsole {
+    param([IntPtr]$Window)
+    [void][AsanDesktopDpi]::ShowWindow($Window, 5)
+}
+
+function Show-AsanGuiFatalError {
+    param([string]$Message)
+    [Console]::Error.WriteLine($Message)
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) { return }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        [void][Windows.Forms.MessageBox]::Show($Message, 'Asan PC NetConfig', 'OK', 'Error')
+    } catch {
+        Write-Verbose $_.Exception.Message
+    }
 }
 
 function New-AsanUiColor {

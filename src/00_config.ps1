@@ -24,8 +24,12 @@ $script:OldAssetRegex   = '^C\d{6}([A-Z][A-Z0-9])$'
 $script:NewAssetRegex   = '^C\d{6}([A-Z]\d)$'
 $script:RawAssetRegex   = '^C\d{6}[A-Z]\d_?$'
 
-# Staging and original file paths are supplied by the bootstrap in the same process.
+# The bootstrap passes staging paths to the application process.
 $script:StageDir = [string]$env:ASAN_STAGE_DIR
+if ($script:StageDir) {
+    # Keep the session active even if the bootstrap is terminated during the GUI.
+    $script:AsanStageLease = [IO.File]::Open((Join-Path $script:StageDir 'session.lock'), 'Open', 'Read', 'ReadWrite')
+}
 $script:SelfBatPath = [string]$env:ASAN_SELF_PATH
 $script:OriginalSelfPath = [string]$env:ASAN_ORIGINAL_SELF_PATH
 $script:OriginalLaunchDir = if ($OriginalSelfPath) { [IO.Path]::GetDirectoryName($OriginalSelfPath) } else { '' }

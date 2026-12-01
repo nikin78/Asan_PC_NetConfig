@@ -116,7 +116,7 @@ function New-AsanStage {
         $newPath = Join-Path $Root ('run_' + [guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($newPath)
         try {
-            $lease = [IO.File]::Open((Join-Path $newPath 'session.lock'), 'CreateNew', 'ReadWrite', 'None')
+            $lease = [IO.File]::Open((Join-Path $newPath 'session.lock'), 'CreateNew', 'ReadWrite', 'Read')
         } catch {
             $reservationError = $_
             try { Remove-AsanStage -Root $Root -Path $newPath }
@@ -148,8 +148,6 @@ function Write-AsanPayloadFile {
 function Invoke-AsanSession {
     param([string]$OriginalPath, [string[]]$Roots, [Security.AccessControl.DirectorySecurity]$Security, [switch]$Cli)
     $stageRoot = $session = $readLock = $null
-    $savedTemp = $env:TEMP
-    $savedTmp = $env:TMP
     $phase = 'staging root'
     $code = 1
     try {
@@ -164,19 +162,16 @@ function Invoke-AsanSession {
             }
         }
         if (-not $session) { throw 'No safe local staging directory could be reserved.' }
-        $env:TEMP = $env:TMP = $session.Path
-        $env:ASAN_STAGE_DIR = $session.Path
-        $env:ASAN_ORIGINAL_SELF_PATH = $OriginalPath
-        $env:ASAN_SELF_PATH = Join-Path $session.Path 'Asan_PC_NetConfig.bat'
+        $stagedBatch = Join-Path $session.Path 'Asan_PC_NetConfig.bat'
         $payload = Join-Path $session.Path 'AsanNetCfg.ps1'
         Write-Host "$env:ASAN_STARTUP_BANNER $($session.Path)"
 
         $phase = 'copy original batch'
-        [IO.File]::Copy($OriginalPath, $env:ASAN_SELF_PATH)
-        [IO.File]::SetAttributes($env:ASAN_SELF_PATH, [IO.FileAttributes]::Normal)
+        [IO.File]::Copy($OriginalPath, $stagedBatch)
+        [IO.File]::SetAttributes($stagedBatch, [IO.FileAttributes]::Normal)
         $phase = 'extract PowerShell payload'
         for ($attempt = 1; $attempt -le 3; $attempt++) {
-            try { Write-AsanPayloadFile -Source $env:ASAN_SELF_PATH -Destination $payload; break }
+            try { Write-AsanPayloadFile -Source $stagedBatch -Destination $payload; break }
             catch [IO.IOException], [UnauthorizedAccessException] {
                 if ($attempt -eq 3) { throw }
                 Start-Sleep -Milliseconds 250
@@ -197,30 +192,39 @@ function Invoke-AsanSession {
         if ($parseErrors) { throw ($parseErrors -join [Environment]::NewLine) }
 
         $phase = 'run staged PowerShell payload'
-        $applicationArgs = @(if ($Cli) { '--cli' })
-        & $payload @applicationArgs | Out-Host
-        $code = $LASTEXITCODE
+        # Inherit the console and streams. The supervisor holds the session until
+        # the application process (and its loaded compiler DLLs) has exited.
+        $startInfo = [Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $startInfo.Arguments = '-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File "' + $payload + '"'
+        if ($Cli) { $startInfo.Arguments += ' --cli' }
+        $startInfo.WorkingDirectory = $env:SystemRoot
+        $startInfo.UseShellExecute = $false
+        $startInfo.EnvironmentVariables['TEMP'] = $session.Path
+        $startInfo.EnvironmentVariables['TMP'] = $session.Path
+        $startInfo.EnvironmentVariables['ASAN_STAGE_DIR'] = $session.Path
+        $startInfo.EnvironmentVariables['ASAN_ORIGINAL_SELF_PATH'] = $OriginalPath
+        $startInfo.EnvironmentVariables['ASAN_SELF_PATH'] = $stagedBatch
+        $application = [Diagnostics.Process]::Start($startInfo)
+        try {
+            $application.WaitForExit()
+            $code = $application.ExitCode
+        } finally { $application.Dispose() }
         if ($code -notin 0, 10) { Write-Host "[ERROR] $phase [$payload] exited with code $code." }
     } catch {
         $stagePath = if ($session) { $session.Path } else { '(unavailable)' }
-        [Console]::Error.WriteLine(('[ERROR] {0}; original=[{1}]; staging=[{2}]; code={3}; {4}' -f
-            $phase, $OriginalPath, $stagePath, $_.Exception.HResult, $_.Exception.Message))
+        Show-AsanLaunchError ('[ERROR] {0}; original=[{1}]; staging=[{2}]; code={3}; {4}' -f
+            $phase, $OriginalPath, $stagePath, $_.Exception.HResult, $_.Exception.Message)
     } finally {
         if ($readLock) { $readLock.Dispose() }
-        $env:TEMP = $savedTemp
-        $env:TMP = $savedTmp
         if ($session) {
             $guard = $null
             try {
-                Set-Location -LiteralPath $env:SystemRoot
-                [IO.Directory]::SetCurrentDirectory($env:SystemRoot)
                 $guard = Enter-AsanStageGuard $stageRoot.Path
                 $session.Lease.Dispose()
                 Remove-AsanStage -Root $stageRoot.Path -Path $session.Path
             } catch {
-                [Console]::Error.WriteLine(('[ERROR] Cleanup [{0}]; code={1}; {2}' -f
-                    $session.Path, $_.Exception.HResult, $_.Exception.Message))
-                $code = 1
+                Write-Verbose "Retained session for the next launch [$($session.Path)]: $($_.Exception.Message)"
             } finally {
                 $session.Lease.Dispose()
                 if ($guard) { $guard.ReleaseMutex(); $guard.Dispose() }
@@ -250,8 +254,14 @@ function Invoke-AsanLauncher {
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($loader))
         Write-Host '[INFO] Requesting administrator privileges (UAC).'
         try {
-            Start-Process -FilePath $hostPath -Verb RunAs -WorkingDirectory $env:SystemRoot -ErrorAction Stop -ArgumentList @(
-                '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-EncodedCommand', $encoded)
+            $elevation = @{
+                FilePath = $hostPath; Verb = 'RunAs'; WorkingDirectory = $env:SystemRoot; ErrorAction = 'Stop'
+                ArgumentList = '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-EncodedCommand', $encoded
+            }
+            # The original batch hands off to the elevated supervisor, which
+            # owns the new console, waits for the application and cleans up.
+            if (-not $cli) { $elevation.WindowStyle = 'Hidden' }
+            Start-Process @elevation
         } catch { throw "UAC elevation failed or was cancelled: $($_.Exception.Message)" }
         return 0
     }
@@ -271,8 +281,6 @@ function Invoke-AsanLauncher {
     Initialize-AsanStorageProbe -CompilerDirectory $windowsTemp
 
     $roots = @('C:\Users\Public\AsanNetCfg\sessions')
-    $local = [Environment]::GetFolderPath('LocalApplicationData')
-    if ($local) { $roots += [IO.Path]::Combine($local, 'Temp\AsanNetCfg\sessions') }
     $security = [Security.AccessControl.DirectorySecurity]::new()
     $security.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
     $rc = Invoke-AsanSession -OriginalPath $originalPath -Roots $roots -Security $security -Cli:$cli

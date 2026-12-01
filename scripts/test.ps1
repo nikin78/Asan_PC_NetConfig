@@ -1,6 +1,6 @@
 ﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification='Local mocks isolate the development PC from native and system mutations.')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanWinFormsHost|AsanConsole|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty)|Remove-Net(IPAddress|Route)|New-(NetIPAddress|Object))$')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanUiRefresh|AsanConsole|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty)|Remove-Net(IPAddress|Route)|New-(AsanGuiForm|AsanGuiWorker|NetIPAddress|Object))$')]
 param([string]$EmbeddedBatPath = '')
 
 $ErrorActionPreference = 'Stop'
@@ -83,7 +83,7 @@ function Test-AsanLauncherSession {
     $stale = Join-Path $stage ('run_' + [guid]::NewGuid().ToString('N'))
     $linked = Join-Path $stage ('run_' + [guid]::NewGuid().ToString('N'))
     $junction = Join-Path $linked 'junction'
-    $lease = $process = $null
+    $lease = $process = $deferredLock = $null
     $utf8 = [Text.UTF8Encoding]::new($true)
     try {
         [void][IO.Directory]::CreateDirectory($fixtureSrc)
@@ -127,9 +127,27 @@ if ([IO.Path]::GetDirectoryName($StageDir) -cne $env:ASAN_TEST_STAGE -or -not [I
     -not [IO.File]::Exists($PSCommandPath)) { throw 'Payload was not extracted into the local staging session.' }
 if ([IO.Directory]::Exists($env:ASAN_TEST_STALE)) { throw 'Stale session was not removed before startup.' }
 if (-not [IO.Directory]::Exists($env:ASAN_TEST_ACTIVE)) { throw 'Active session was removed.' }
+$compiler = [CodeDom.Compiler.CompilerParameters]::new()
+$compiler.CompilerOptions = '/langversion:5'
+Add-Type -CompilerParameters $compiler -TypeDefinition 'public class AsanLoadedCleanupProbe {}'
+$dll = [AsanLoadedCleanupProbe].Assembly.Location
+if ([IO.Path]::GetDirectoryName($dll) -ine $StageDir -or -not [IO.File]::Exists($dll)) {
+    throw "Expected the loaded assembly in the staging directory, got [$dll]."
+}
+try {
+    [IO.File]::Open($dll, 'Open', 'ReadWrite', 'None').Dispose()
+    throw 'The loaded assembly could be opened exclusively.'
+} catch [IO.IOException], [UnauthorizedAccessException] {
+    [Console]::WriteLine('ASAN_LOADED_DLL_LOCKED')
+}
 Set-Location -LiteralPath $StageDir
 [IO.Directory]::SetCurrentDirectory($StageDir)
 if ($env:ASAN_TEST_FAIL -eq '1') { throw 'Intentional fixture startup failure.' }
+if ($env:ASAN_TEST_DEFER -eq '1') {
+    [IO.File]::WriteAllText((Join-Path $StageDir 'held.tmp'), 'Fixture lock')
+    [Console]::WriteLine('ASAN_DEFER ' + $StageDir)
+    if ([Console]::ReadLine() -cne 'continue') { throw 'Deferred cleanup fixture was not released.' }
+}
 [Console]::WriteLine('ASAN_LAUNCH_PROBE_OK')
 exit 0
 '@
@@ -157,6 +175,7 @@ exit 0
         $psi.EnvironmentVariables['ASAN_TEST_STALE'] = $stale
         $psi.EnvironmentVariables['ASAN_TEST_ACTIVE'] = $active
         $psi.EnvironmentVariables['ASAN_TEST_FAIL'] = '0'
+        $psi.EnvironmentVariables['ASAN_TEST_DEFER'] = '0'
         $process = [Diagnostics.Process]::Start($psi)
         $output = Read-LauncherProbeResult $process
         if ($process.ExitCode -ne 0 -or $output -notmatch 'ASAN_LAUNCH_PROBE_OK') { throw "Launcher fixture failed: $output" }
@@ -166,7 +185,9 @@ exit 0
         Assert-Equal ([IO.Directory]::Exists($stale)) $false 'Unlocked stale session is cleaned before launch'
         Assert-Equal ([IO.File]::Exists((Join-Path $active 'session.lock'))) $true 'Active session lease is preserved'
         Assert-Equal (([IO.File]::GetAttributes($junction) -band [IO.FileAttributes]::ReparsePoint) -ne 0) $true 'Stale session junction is never followed'
-        Assert-Equal @([IO.Directory]::EnumerateDirectories($stage)).Count 2 'Current session is deleted after leaving its working directory'
+        Assert-Equal ($output -match 'ASAN_LOADED_DLL_LOCKED') $true 'PowerShell 5.1 holds its staged Add-Type DLL open'
+        Assert-Equal @([IO.Directory]::EnumerateDirectories($stage)).Count 2 'Batch waits for the application exit and removes its loaded DLL and working directory'
+        Assert-Equal ($output -match '\[ERROR\] Cleanup|Press Enter to close|Press any key') $false 'Successful cleanup has no error or exit prompt'
         Assert-Equal ([IO.File]::GetAttributes($batch)) ([IO.FileAttributes]::ReadOnly) 'Read-only batch source attributes are preserved'
 
         $process.Dispose()
@@ -175,9 +196,41 @@ exit 0
         $process = [Diagnostics.Process]::Start($psi)
         $output = Read-LauncherProbeResult $process
         Assert-Equal $process.ExitCode 1 'Startup exception propagates a nonzero exit code'
-        Assert-Equal ($output -match 'run staged PowerShell payload; original=' -and $output -match 'Intentional fixture startup failure') $true 'Startup error identifies its phase and cause'
+        Assert-Equal ($output -match 'run staged PowerShell payload' -and $output -match 'Intentional fixture startup failure') $true 'Startup error identifies its phase and cause'
+        Assert-Equal ($output -match 'Press Enter to close|Press any key') $false 'Startup failure exits without an input prompt'
         Assert-Equal @([IO.Directory]::EnumerateDirectories($stage)).Count 2 'Failed startup also removes its own session'
+
+        $process.Dispose()
+        $process = $null
+        $psi.EnvironmentVariables['ASAN_TEST_FAIL'] = '0'
+        $psi.EnvironmentVariables['ASAN_TEST_DEFER'] = '1'
+        $process = [Diagnostics.Process]::Start($psi)
+        $deferred = $null
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while ($deadline.ElapsedMilliseconds -lt 30000) {
+            $line = $process.StandardOutput.ReadLineAsync()
+            if (-not $line.Wait([Math]::Max(0, 30000 - [int]$deadline.ElapsedMilliseconds)) -or $null -eq $line.Result) { break }
+            if ($line.Result -match '^ASAN_DEFER (.+)$') { $deferred = $Matches[1]; break }
+        }
+        if (-not $deferred -or [IO.Path]::GetDirectoryName($deferred) -ine $stage -or
+            [IO.Path]::GetFileName($deferred) -cnotmatch '^run_[0-9a-f]{32}$') { throw 'Deferred fixture did not provide a valid session path.' }
+        $deferredLock = [IO.File]::Open((Join-Path $deferred 'held.tmp'), 'Open', 'Read', 'None')
+        $process.StandardInput.WriteLine('continue')
+        $output = Read-LauncherProbeResult $process
+        Assert-Equal $process.ExitCode 0 'A temporarily locked cleanup file preserves the successful exit code'
+        Assert-Equal ($output -match '\[ERROR\] Cleanup|Press Enter to close|Press any key') $false 'Deferred cleanup stays quiet'
+        Assert-Equal ([IO.Directory]::Exists($deferred)) $true 'Locked cleanup file leaves a session for the next launch'
+        $deferredLock.Dispose()
+        $deferredLock = $null
+        $process.Dispose()
+        $process = $null
+        $psi.EnvironmentVariables['ASAN_TEST_DEFER'] = '0'
+        $process = [Diagnostics.Process]::Start($psi)
+        $output = Read-LauncherProbeResult $process
+        if ($process.ExitCode -ne 0) { throw "Deferred cleanup retry launch failed: $output" }
+        Assert-Equal ([IO.Directory]::Exists($deferred)) $false 'Next launch cleans the deferred session after its file unlocks'
     } finally {
+        if ($deferredLock) { $deferredLock.Dispose() }
         $probeFinished = -not $process -or $process.HasExited
         if ($process) { $process.Dispose() }
         if ($lease) { $lease.Dispose() }
@@ -212,31 +265,55 @@ Test-AsanLauncherSession
 & {
     $script:entryCalls = [Collections.Generic.List[string]]::new()
     $stubs = {
-        function Start-AsanWinFormsHost {
+        function Initialize-AsanWinFormsHost {
+            $script:entryCalls.Add('GUI')
+            if ($script:simulateGuiFailure -eq 'Startup') { throw 'Simulated startup failure.' }
+        }
+        function New-AsanGuiWorker {
             param($Definitions)
             if ('Start-AsanConsole' -notin $Definitions.Name) { throw 'GUI definitions missing from the payload AST.' }
-            $script:entryCalls.Add('GUI')
-            if ($script:simulateGuiFailure) { throw 'Simulated startup failure.' }
-            $false
         }
+        function New-AsanGuiForm {
+            $script:AsanGui = @{ Worker = $null; RebootRequested = $false }
+            $form = [pscustomobject]@{ Shown = $null }
+            $form | Add-Member -MemberType ScriptMethod -Name Add_Shown -Value { $this.Shown = $args[0] }
+            $form | Add-Member -MemberType ScriptMethod -Name ShowDialog -Value {
+                & $this.Shown
+                if ($script:simulateGuiFailure -eq 'AfterShown') { throw 'Simulated failure after Shown.' }
+            }
+            $form
+        }
+        function Start-AsanUiRefresh { $script:entryCalls.Add('REFRESH') }
+        function Close-AsanGui { $script:AsanGui = $null }
+        function Hide-AsanGuiConsole { $script:entryCalls.Add('HIDE'); [IntPtr]42 }
+        function Show-AsanGuiConsole { if ($args[0] -eq [IntPtr]42) { $script:entryCalls.Add('SHOW') } }
+        function Show-AsanGuiFatalError { $script:entryCalls.Add('ERROR') }
         function Start-AsanConsole { $script:entryCalls.Add('CLI') }
     }
     $entryText = [IO.File]::ReadAllText((Join-Path $root 'src\70_entry.ps1'), [Text.Encoding]::UTF8)
     $entryTokens = $entryErrors = $null
     $entryAst = [Management.Automation.Language.Parser]::ParseInput($entryText, [ref]$entryTokens, [ref]$entryErrors)
     if ($entryErrors) { throw ($entryErrors -join [Environment]::NewLine) }
-    $entryBody = $entryText.Substring($entryAst.EndBlock.Statements[0].Extent.StartOffset) -replace '(?m)^exit 0\r?$', ''
-    $entryPoint = [scriptblock]::Create($stubs.ToString() + [Environment]::NewLine + $entryBody)
-    $script:simulateGuiFailure = $false
-    & $entryPoint
-    Assert-Equal ($script:entryCalls -join ',') 'GUI' 'Payload starts the GUI by default'
+    $entryBody = $entryText.Substring($entryAst.EndBlock.Statements[0].Extent.StartOffset) -replace '(?m)^(\s*)exit ([01])\r?$', '$1return $2'
+    $actions = [IO.File]::ReadAllText((Join-Path $root 'src\61_gui_actions.ps1'), [Text.Encoding]::UTF8)
+    $actionsAst = [Management.Automation.Language.Parser]::ParseInput($actions, [ref]$entryTokens, [ref]$entryErrors)
+    if ($entryErrors) { throw ($entryErrors -join [Environment]::NewLine) }
+    $guiHost = $actionsAst.EndBlock.Statements | Where-Object Name -eq 'Start-AsanWinFormsHost'
+    $entryPoint = [scriptblock]::Create(@($stubs.ToString(), $guiHost.Extent.Text, $entryBody) -join [Environment]::NewLine)
+    $script:simulateGuiFailure = ''
+    Assert-Equal (& $entryPoint) 0 'Normal GUI exit succeeds'
+    Assert-Equal ($script:entryCalls -join ',') 'GUI,HIDE,REFRESH,SHOW' 'GUI hides its console when shown and restores it on exit'
     $script:entryCalls.Clear()
-    & $entryPoint --cli
-    Assert-Equal ($script:entryCalls -join ',') 'CLI' 'Payload honors --cli before GUI initialization'
+    Assert-Equal (& $entryPoint --cli) 0 'CLI exit succeeds'
+    Assert-Equal ($script:entryCalls -join ',') 'CLI' 'CLI skips GUI initialization and console hiding'
     $script:entryCalls.Clear()
-    $script:simulateGuiFailure = $true
-    & $entryPoint
-    Assert-Equal ($script:entryCalls -join ',') 'GUI,CLI' 'GUI initialization failure falls back to the console'
+    $script:simulateGuiFailure = 'Startup'
+    Assert-Equal (& $entryPoint) 1 'GUI startup failure exits with an error'
+    Assert-Equal ($script:entryCalls -join ',') 'GUI,ERROR' 'GUI startup failure displays an error with the console still visible'
+    $script:entryCalls.Clear()
+    $script:simulateGuiFailure = 'AfterShown'
+    Assert-Equal (& $entryPoint) 1 'GUI failure after Shown exits with an error'
+    Assert-Equal ($script:entryCalls -join ',') 'GUI,HIDE,REFRESH,ERROR,SHOW' 'Fatal GUI failure reports the error and restores its console'
 }
 
 Initialize-Nc6Win32Probe

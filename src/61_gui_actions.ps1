@@ -1133,7 +1133,8 @@ function Start-AsanWinFormsHost {
     try {
         $script:AsanGui.Worker = New-AsanGuiWorker $Definitions
         $form.Add_Shown({
-            $script:AsanGuiWasVisible = $true
+            try { $script:AsanHiddenConsole = Hide-AsanGuiConsole }
+            catch { Write-Verbose $_.Exception.Message }
             try { Start-AsanUiRefresh } catch { Show-AsanUiError $_ }
         })
         [void]$form.ShowDialog()
