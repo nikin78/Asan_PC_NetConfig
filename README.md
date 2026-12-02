@@ -1,6 +1,6 @@
 # Asan PC NetConfig
 
-Windows PC 교체 전후에 네트워크와 자산 정보를 백업하고 복원합니다. **현재 버전 v0.9.3**
+Windows PC 교체 전후에 네트워크와 자산 정보를 백업하고 복원합니다. **현재 버전 v0.10.0**
 
 [![최신 릴리즈](https://img.shields.io/github/v/release/nikin78/asan_pc_netconfig)](https://github.com/nikin78/asan_pc_netconfig/releases/latest)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue)](https://github.com/nikin78/asan_pc_netconfig/blob/main/LICENSE)
@@ -9,8 +9,8 @@ Windows PC 교체 전후에 네트워크와 자산 정보를 백업하고 복원
 ## 빠른 시작
 
 1. [Releases](https://github.com/nikin78/asan_pc_netconfig/releases/latest)에서 버전이 붙은 배치 파일을 받습니다.
-2. `Asan_PC_NetConfig_v0.9.3.bat`를 더블클릭하고 관리자 권한 요청을 승인합니다. GUI 작업 로그는 창 아래쪽의 **상세 로그 보기**에서 확인할 수 있습니다.
-3. 대화형 CLI는 명령 프롬프트에서 `Asan_PC_NetConfig_v0.9.3.bat --cli`로 실행합니다.
+2. `Asan_PC_NetConfig_v0.10.0.bat`를 더블클릭하고 관리자 권한 요청을 승인합니다. GUI 작업 로그는 창 아래쪽의 **상세 로그 보기**에서 확인할 수 있습니다.
+3. 대화형 CLI는 명령 프롬프트에서 `Asan_PC_NetConfig_v0.10.0.bat --cli`로 실행합니다.
 
 ![합성 샘플 PC를 사용한 Asan PC NetConfig 백업 화면 예시](docs/images/gui_overview.svg)
 
@@ -44,7 +44,7 @@ flowchart LR
 
 Windows 10/11, Windows PowerShell 5.1, 관리자 권한이 필요합니다. 내장 DB는 메모리에서 해제하고 로컬 스테이징 세션은 정상 종료 시 삭제합니다.
 
-다운로드 무결성은 `Get-FileHash .\Asan_PC_NetConfig_v0.9.3.bat -Algorithm SHA256`의 결과를 `SHA256SUMS.txt`와 비교해 확인합니다.
+다운로드 무결성은 `Get-FileHash .\Asan_PC_NetConfig_v0.10.0.bat -Algorithm SHA256`의 결과를 `SHA256SUMS.txt`와 비교해 확인합니다.
 
 ## 빌드와 테스트
 
@@ -56,7 +56,7 @@ Invoke-ScriptAnalyzer -Path .\src -Recurse -Severity Error,Warning
 Invoke-ScriptAnalyzer -Path .\scripts -Recurse -Severity Error,Warning
 ```
 
-기본 출력은 `dist\Asan_PC_NetConfig_v0.9.3.bat`입니다. `-EmbedDb`에는 `data\Asan_AssetDB.csv`와 `config\site.local.json`이 필요합니다.
+기본 출력은 `dist\Asan_PC_NetConfig_v0.10.0.bat`입니다. `-EmbedDb`에는 `data\Asan_AssetDB.csv`와 `config\site.local.json`이 필요합니다.
 현장값만 내장하려면 `-SiteConfig`를, 설정 파일을 따로 지정하려면 `-SiteConfigPath`를 사용합니다.
 
 공유 폴더나 이동식 매체에서 `[U]`로 DB를 갱신하면 버전과 날짜가 붙은 배치를 로컬 바탕화면에 저장합니다.
