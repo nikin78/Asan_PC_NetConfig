@@ -1295,7 +1295,7 @@ function Show-AsanUiNetClientSidePanel {
         $ui.SidePanel = New-AsanUiNetClientSidePanel
     }
     Update-AsanUiNetClientSidePanel
-    Set-AsanUiSidePanelBounds -SideForm $ui.SidePanel.Form -WorkingArea $WorkingArea
+    Set-AsanUiSidePanelLocation -SideForm $ui.SidePanel.Form -WorkingArea $WorkingArea
     if (-not $ui.SidePanel.Form.Visible) {
         $ui.SidePanel.Form.Show()
     } else {
@@ -1329,7 +1329,6 @@ function Start-AsanUiNetClientSetup {
     if ($ui.Active -or $ui.RestoreJob -or -not $ui.ActivationPassed) { return }
     Start-AsanUiTask 'NetClient6 상태 및 설치 파일을 확인하는 중입니다.' 'Get-AsanGuiNetClientPlan' @{} {
         param($plan)
-        $ui = $script:AsanGui
         $skipInstall = $false
         if ($plan.Window.IsRunning -or $plan.Window.InstalledExe) {
             $choice = Confirm-AsanUiNetClientExisting -IsRunning:([bool]$plan.Window.IsRunning)

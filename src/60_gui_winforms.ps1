@@ -1,4 +1,4 @@
-﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These functions construct or update in-memory WinForms controls.', Scope='Function', Target='^(New-Asan(Ui.*|GuiForm)|Set-AsanUi(ButtonState|ControlScale|SidePanelBounds))$')]
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These functions construct or update in-memory WinForms controls.', Scope='Function', Target='^(New-Asan(Ui.*|GuiForm)|Set-AsanUi(ButtonState|ControlScale|SidePanelLocation))$')]
 param()
 
 function Initialize-AsanWinFormsHost {
@@ -844,7 +844,7 @@ function Get-AsanUiSidePanelLocation {
     return [Drawing.Point]::new([int]$x, [int]$y)
 }
 
-function Set-AsanUiSidePanelBounds {
+function Set-AsanUiSidePanelLocation {
     param($SideForm, [Drawing.Rectangle]$WorkingArea = [Drawing.Rectangle]::Empty)
     $ui = $script:AsanGui
     if (-not $ui -or -not $SideForm -or $SideForm.IsDisposed) { return }

@@ -41,7 +41,8 @@ if ($version -cnotmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]
     throw 'VERSION must contain an ASCII SemVer version.'
 }
 $appVersion = 'v' + $version.Trim()
-if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+$defaultOutput = [string]::IsNullOrWhiteSpace($OutputPath)
+if ($defaultOutput) {
     $OutputPath = Join-Path $ProjectRoot ("dist\Asan_PC_NetConfig_$appVersion.bat")
 }
 
@@ -370,6 +371,13 @@ $dbIdx = $finalText.LastIndexOf($markerDb)
 $extractedPs = if ($dbIdx -gt $start) { $finalText.Substring($start, $dbIdx - $start) } else { $finalText.Substring($start) }
 if ($extractedPs.Trim().Length -lt 100) {
     throw 'Post-build check failed: Extracted PowerShell payload is unexpectedly short.'
+}
+
+if ($defaultOutput) {
+    $checksumPath = Join-Path $outDir 'SHA256SUMS.txt'
+    $hash = (Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $checksumLine = '{0}  {1}' -f $hash, (Split-Path -Leaf $OutputPath)
+    [IO.File]::WriteAllText($checksumPath, ($checksumLine + "`r`n"), [Text.Encoding]::ASCII)
 }
 
 Write-Host ''
