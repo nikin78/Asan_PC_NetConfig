@@ -1,6 +1,6 @@
 ﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification='Local mocks isolate the development PC from native and system mutations.')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanUiRefresh|AsanConsole|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty|AsanAdapterEnabled)|Remove-Net(IPAddress|Route)|New-(AsanGuiForm|AsanGuiWorker|NetIPAddress|Object|Nc6FixtureProcess))$')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanUiRefresh|AsanConsole|AsanWinFormsHost|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty|AsanAdapterEnabled)|Remove-Net(IPAddress|Route)|New-(AsanGuiForm|AsanGuiWorker|NetIPAddress|Object|Nc6FixtureProcess))$')]
 param([string]$EmbeddedBatPath = '')
 
 $ErrorActionPreference = 'Stop'
@@ -54,7 +54,7 @@ Assert-Equal (Test-AsanAssetName 'C149802H3').Category 'DISPOSAL' 'C14 H3'
 $versionBytes = [IO.File]::ReadAllBytes((Join-Path $root 'VERSION'))
 $version = [Text.Encoding]::ASCII.GetString($versionBytes)
 Assert-Equal ($version -cmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\r?\n)?\z') $true 'VERSION is ASCII SemVer'
-Assert-Equal $version.Trim() '0.9.1' 'VERSION matches the release version'
+Assert-Equal $version.Trim() '0.9.2' 'VERSION matches the release version'
 Assert-Equal $AppVersion ('v' + $version.Trim()) 'AppVersion matches VERSION'
 $readme = [IO.File]::ReadAllText((Join-Path $root 'README.md'), [Text.Encoding]::UTF8)
 Assert-Equal ($readme.Contains("**현재 버전 $AppVersion**")) $true 'README matches VERSION'
@@ -651,6 +651,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
                 param([int]$Milliseconds)
                 $waits.Add($Milliseconds)
                 $readLock.Dispose()
+                if ($waits.Count -gt 1) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds 80 }
             }
             try {
                 Write-AssetDbBatch -SourcePath $bat -TargetPath $desktopBat -Records $records
@@ -669,7 +670,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
             function Write-AssetDbBatch {
                 param($SourcePath, $TargetPath, $BackupPath, $Records)
                 Assert-Equal $SourcePath $bat 'Network original uses local staged batch'
-                Assert-Equal (Split-Path -Leaf $TargetPath) "Asan_PC_NetConfig_Updated_$(Get-Date -Format 'yyyyMMdd').bat" 'Network original exports dated desktop batch'
+                Assert-Equal (Split-Path -Leaf $TargetPath) "Asan_PC_NetConfig_$($AppVersion)_Updated_$(Get-Date -Format 'yyyyMMdd').bat" 'Network original exports versioned dated desktop batch'
                 Assert-Equal $Records.Count 3 'Desktop export receives all records'
                 Assert-Equal $BackupPath '' 'Desktop export has no original backup'
             }
@@ -797,6 +798,235 @@ foreach ($task in $guiTasks) {
     }
 }
 Assert-Equal ($guiTasks.Count -gt 0) $true "All $($guiTasks.Count) GUI runspace operation signatures match"
+
+# Regression 1 & 2: Embedded site config precedence, scope isolation, and zero-config non-embedded fallback.
+& {
+    $cfgFixture = Join-Path $PSScriptRoot ('test-sitecfg-' + [guid]::NewGuid().ToString('N'))
+    $launchDir = Join-Path $cfgFixture 'launch'
+    $siteJsonPath = Join-Path $cfgFixture 'embedded-site.json'
+    $localJsonPath = Join-Path $launchDir 'site.local.json'
+    $embeddedSiteBat = Join-Path $cfgFixture 'embedded-site.bat'
+    $plainBat = Join-Path $cfgFixture 'plain.bat'
+    $savedState = @{
+        Dns1 = $script:FixedDnsPrimary; Dns2 = $script:FixedDnsSecond; Ssid = $script:TargetWifiSSID
+        Backup = $script:BackupServerIp; Ext = $script:SupportExt; Embedded = $script:EmbeddedSiteConfig
+        OrigSelf = $script:OriginalSelfPath; OrigDir = $script:OriginalLaunchDir; SelfBat = $script:SelfBatPath
+        EnvOrig = $env:ASAN_ORIGINAL_SELF_PATH
+    }
+    try {
+        [void][IO.Directory]::CreateDirectory($launchDir)
+        $embeddedJson = @{
+            ASAN_DNS_PRIMARY       = '192.0.2.11'
+            ASAN_DNS_SECONDARY     = '198.51.100.11'
+            ASAN_WIFI_SSID         = 'Embedded-WiFi'
+            ASAN_BACKUP_SERVER     = '203.0.113.11'
+            ASAN_SUPPORT_EXTENSION = '1111'
+        } | ConvertTo-Json
+        [IO.File]::WriteAllText($siteJsonPath, $embeddedJson, [Text.UTF8Encoding]::new($false))
+        & (Join-Path $PSScriptRoot 'build.ps1') -SiteConfig $siteJsonPath -OutputPath $embeddedSiteBat
+        & (Join-Path $PSScriptRoot 'build.ps1') -OutputPath $plainBat
+
+        $builtEmbeddedText = [IO.File]::ReadAllText($embeddedSiteBat, [Text.Encoding]::UTF8)
+        $builtPlainText = [IO.File]::ReadAllText($plainBat, [Text.Encoding]::UTF8)
+        Assert-Equal ($builtEmbeddedText -match '(?m)^\$script:EmbeddedSiteConfig = ''([A-Za-z0-9+/=]+)''\r?$') $true 'Build injects Base64 site config with -SiteConfig'
+        $injectedPayload = $matches[1]
+        Assert-Equal ($builtPlainText -match '(?m)^\$script:EmbeddedSiteConfig = ''''\r?$') $true 'Non-embedded build clears site config token cleanly'
+
+        $envScopes = @{ Process = @{}; User = @{}; Machine = @{} }
+        function Get-AsanEnvironmentValue {
+            param([string]$Name, [string]$Scope)
+            return [string]$envScopes[$Scope][$Name]
+        }
+
+        # Scope check: outer local $OriginalSelfPath must never shadow $script:OriginalSelfPath in 00_config.ps1.
+        & {
+            $OriginalSelfPath = 'C:\Shadowed\WrongPath.bat'
+            Assert-Equal ($OriginalSelfPath.Length -gt 0) $true 'Shadow variable initialized'
+            $env:ASAN_ORIGINAL_SELF_PATH = Join-Path $launchDir 'Asan_PC_NetConfig_v0.9.2.bat'
+            $cfgCode = [IO.File]::ReadAllText((Join-Path $root 'src\00_config.ps1'), [Text.Encoding]::UTF8)
+            . ([scriptblock]::Create($cfgCode))
+            Assert-Equal $script:OriginalLaunchDir $launchDir 'OriginalLaunchDir uses $script:OriginalSelfPath without scope shadowing'
+        }
+
+        # Embedded defaults alone (zero env vars, no launch site.local.json).
+        Initialize-AsanSiteConfig -LaunchDir '' -EmbeddedPayload $injectedPayload
+        Assert-Equal $script:FixedDnsPrimary '192.0.2.11' 'Embedded primary DNS loads without env vars'
+        Assert-Equal $script:FixedDnsSecond '198.51.100.11' 'Embedded secondary DNS loads without env vars'
+        Assert-Equal $script:TargetWifiSSID 'Embedded-WiFi' 'Embedded Wi-Fi SSID loads without env vars'
+        Assert-Equal $script:BackupServerIp '203.0.113.11' 'Embedded backup server loads without env vars'
+        Assert-Equal $script:SupportExt '1111' 'Embedded support extension loads without env vars'
+        Assert-Equal @(Get-AsanMissingSiteSetting -Feature 'All').Count 0 'All 5 site settings satisfied by embedded defaults'
+
+        # 5-tier precedence: Process > User > Machine > Launch site.local.json > Embedded.
+        $localOverrideJson = @{
+            ASAN_DNS_PRIMARY   = '192.0.2.22'
+            ASAN_DNS_SECONDARY = '198.51.100.22'
+            ASAN_WIFI_SSID     = 'LocalJson-WiFi'
+            ASAN_BACKUP_SERVER = '203.0.113.22'
+        } | ConvertTo-Json
+        [IO.File]::WriteAllText($localJsonPath, $localOverrideJson, [Text.UTF8Encoding]::new($false))
+        $envScopes['Machine'] = @{ ASAN_DNS_PRIMARY = '192.0.2.33'; ASAN_DNS_SECONDARY = '198.51.100.33'; ASAN_WIFI_SSID = 'Machine-WiFi' }
+        $envScopes['User']    = @{ ASAN_DNS_PRIMARY = '192.0.2.44'; ASAN_DNS_SECONDARY = '198.51.100.44' }
+        $envScopes['Process'] = @{ ASAN_DNS_PRIMARY = '192.0.2.55' }
+        Initialize-AsanSiteConfig -LaunchDir $launchDir -EmbeddedPayload $injectedPayload
+        Assert-Equal $script:FixedDnsPrimary '192.0.2.55' 'Process env overrides User, Machine, site.local.json and Embedded'
+        Assert-Equal $script:FixedDnsSecond '198.51.100.44' 'User env overrides Machine, site.local.json and Embedded'
+        Assert-Equal $script:TargetWifiSSID 'Machine-WiFi' 'Machine env overrides site.local.json and Embedded'
+        Assert-Equal $script:BackupServerIp '203.0.113.22' 'Launch folder site.local.json overrides Embedded'
+        Assert-Equal $script:SupportExt '1111' 'Embedded value fills remaining unset item'
+
+        # Non-embedded build with zero env vars and no site.local.json: safe startup & action-time guidance.
+        $envScopes = @{ Process = @{}; User = @{}; Machine = @{} }
+        Initialize-AsanSiteConfig -LaunchDir '' -EmbeddedPayload ''
+        Assert-Equal @(Get-AsanMissingSiteSetting -Feature 'All').Count 5 'Zero-config non-embedded state reports 5 missing items'
+
+        $entryCallsZero = [Collections.Generic.List[string]]::new()
+        $entryTextZero = [IO.File]::ReadAllText((Join-Path $root 'src\70_entry.ps1'), [Text.Encoding]::UTF8)
+        $eTok = $eErr = $null
+        $eAst = [Management.Automation.Language.Parser]::ParseInput($entryTextZero, [ref]$eTok, [ref]$eErr)
+        $eBody = $entryTextZero.Substring($eAst.EndBlock.Statements[0].Extent.StartOffset) -replace '(?m)^(\s*)exit ([01])\r?$', '$1return $2'
+        $zeroStubs = {
+            function Start-AsanWinFormsHost { $entryCallsZero.Add('GUI_OK'); return $false }
+            function Start-AsanConsole { $entryCallsZero.Add('CLI_OK') }
+            function Show-AsanGuiFatalError { $entryCallsZero.Add('FATAL') }
+        }
+        $zeroEntry = [scriptblock]::Create(@($zeroStubs.ToString(), $eBody) -join [Environment]::NewLine)
+        Assert-Equal (& $zeroEntry) 0 'Non-embedded GUI entry succeeds without site env vars'
+        Assert-Equal (& $zeroEntry --cli) 0 'Non-embedded CLI entry succeeds without site env vars'
+        Assert-Equal ($entryCallsZero -join ',') 'GUI_OK,CLI_OK' 'Zero-config startup enters GUI and CLI without fatal error'
+
+        $dummyNic = [pscustomobject]@{ ifIndex = 9; Name = 'Test LAN'; Status = 'Up' }
+        Assert-Equal ((Set-AsanStaticIPv4 -Nic $dummyNic -TargetIp '192.0.2.50' -TargetGw '192.0.2.1' -Detailed 3>$null).Status) 'Failed' 'Set-AsanStaticIPv4 safely rejects apply when DNS settings are missing'
+        Assert-Equal (Test-AsanActivationPing -Gateway '192.0.2.1' 3>$null) $false 'Test-AsanActivationPing safely returns false when Ping settings are missing'
+
+        & {
+            foreach ($guiMod in '60_gui_winforms', '61_gui_actions') {
+                $guiSrc = [IO.File]::ReadAllText((Join-Path $root "src\$guiMod.ps1"), [Text.Encoding]::UTF8)
+                . ([scriptblock]::Create($guiSrc))
+            }
+            $promptedMissing = [Collections.Generic.List[string]]::new()
+            function Show-AsanUiMissingConfig { param([string[]]$Missing) $promptedMissing.Add(($Missing -join '+')) }
+            Initialize-AsanWinFormsHost
+            $zeroForm = New-AsanGuiForm
+            try {
+                $zeroForm.ShowInTaskbar = $false
+                $zeroForm.Opacity = 0
+                $zeroForm.Show()
+                Assert-Equal $script:AsanGui.Warning.Visible $true 'GUI displays missing site config warning banner on startup'
+                Assert-Equal ($script:AsanGui.CableWarning.Text -match '현장 설정 미구성') $true 'GUI banner explains missing site config'
+                $script:AsanGui.Info = [pscustomobject]@{ ComputerName = 'C249800H3'; Workgroup = 'WORKGROUP'; IPAddress = '192.0.2.50'; Gateway = '192.0.2.1' }
+                $adapterItem = [pscustomobject]@{ Label = 'Ethernet'; Type = 'WIRED'; Nic = $dummyNic }
+                [void]$script:AsanGui.Fields.Adapter.Items.Add($adapterItem)
+                $script:AsanGui.Fields.Adapter.SelectedIndex = 0
+                Start-AsanUiRestore
+                Start-AsanUiMaintenance
+                Assert-Equal $promptedMissing[0] 'ASAN_DNS_PRIMARY+ASAN_DNS_SECONDARY+ASAN_BACKUP_SERVER' 'Wired restore prompts exact missing settings at execution time'
+                Assert-Equal $promptedMissing[1] 'ASAN_DNS_PRIMARY+ASAN_BACKUP_SERVER' 'Maintenance ping prompts exact missing settings at execution time'
+            } finally {
+                Close-AsanGui
+                if ($zeroForm -and -not $zeroForm.IsDisposed) { $zeroForm.Dispose() }
+            }
+        }
+    } finally {
+        $env:ASAN_ORIGINAL_SELF_PATH = $savedState.EnvOrig
+        $script:FixedDnsPrimary = $savedState.Dns1
+        $script:FixedDnsSecond = $savedState.Dns2
+        $script:TargetWifiSSID = $savedState.Ssid
+        $script:BackupServerIp = $savedState.Backup
+        $script:SupportExt = $savedState.Ext
+        $script:EmbeddedSiteConfig = $savedState.Embedded
+        $script:OriginalSelfPath = $savedState.OrigSelf
+        $script:OriginalLaunchDir = $savedState.OrigDir
+        $script:SelfBatPath = $savedState.SelfBat
+        if ([IO.Directory]::Exists($cfgFixture)) { [IO.Directory]::Delete($cfgFixture, $true) }
+    }
+}
+
+# Regression 3: Versioned default build filename Asan_PC_NetConfig_v{VERSION}.bat and [U] worker propagation.
+& {
+    $verFixture = Join-Path $PSScriptRoot ('test-verbuild-' + [guid]::NewGuid().ToString('N'))
+    $verSrc = Join-Path $verFixture 'src'
+    try {
+        [void][IO.Directory]::CreateDirectory($verSrc)
+        foreach ($srcFile in Get-ChildItem -LiteralPath (Join-Path $root 'src') -File) {
+            [IO.File]::Copy($srcFile.FullName, (Join-Path $verSrc $srcFile.Name))
+        }
+        [IO.File]::Copy((Join-Path $root 'VERSION'), (Join-Path $verFixture 'VERSION'))
+        & (Join-Path $PSScriptRoot 'build.ps1') -ProjectRoot $verFixture
+        $expectedDefaultBat = Join-Path $verFixture "dist\Asan_PC_NetConfig_$AppVersion.bat"
+        $legacyUnversionedBat = Join-Path $verFixture 'dist\Asan_PC_NetConfig.bat'
+        Assert-Equal ([IO.File]::Exists($expectedDefaultBat)) $true 'build.ps1 defaults to Asan_PC_NetConfig_v{VERSION}.bat'
+        Assert-Equal ([IO.File]::Exists($legacyUnversionedBat)) $false 'build.ps1 no longer writes unversioned default filename'
+
+        $allDefs = [Collections.Generic.List[object]]::new()
+        foreach ($modName in '00_config','01_storage','10_db_engine','20_netclient6','30_network_wifi','40_ipv4_activation','50_workflows','61_gui_actions') {
+            $mAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root "src\$modName.ps1"), [ref]$tokens, [ref]$errors)
+            foreach ($stmt in $mAst.EndBlock.Statements) {
+                if ($stmt -is [Management.Automation.Language.FunctionDefinitionAst]) { $allDefs.Add($stmt) }
+            }
+        }
+        . ([scriptblock]::Create(($allDefs | Where-Object Name -eq 'New-AsanGuiWorker').Extent.Text))
+        $worker = New-AsanGuiWorker $allDefs.ToArray()
+        try {
+            $ps = [powershell]::Create()
+            try {
+                $ps.Runspace = $worker
+                [void]$ps.AddScript('$AppVersion')
+                $workerVer = @($ps.Invoke())[0]
+                Assert-Equal $workerVer $AppVersion 'GUI worker runspace receives AppVersion for [U] versioned batch export'
+            } finally { $ps.Dispose() }
+        } finally { $worker.Dispose() }
+    } finally {
+        if ([IO.Directory]::Exists($verFixture)) { [IO.Directory]::Delete($verFixture, $true) }
+    }
+}
+
+# Regression 4: Secondary local staging fallback when primary root fails SDDL verification, plus session cleanup.
+& {
+    $stageFixture = Join-Path $PSScriptRoot ('test-stagefallback-' + [guid]::NewGuid().ToString('N'))
+    $badPrimary = Join-Path $stageFixture 'primary\sessions'
+    $goodSecondary = Join-Path $stageFixture 'secondary\sessions'
+    $miniBat = Join-Path $stageFixture 'MiniProbe.bat'
+    try {
+        $bootSrc = [IO.File]::ReadAllText((Join-Path $root 'src\launcher_bootstrap.ps1'), [Text.Encoding]::UTF8)
+        $bTok = $bErr = $null
+        $bAst = [Management.Automation.Language.Parser]::ParseInput($bootSrc, [ref]$bTok, [ref]$bErr)
+        if ($bErr) { throw ($bErr -join [Environment]::NewLine) }
+        foreach ($fn in $bAst.EndBlock.Statements) {
+            if ($fn -is [Management.Automation.Language.FunctionDefinitionAst]) {
+                . ([scriptblock]::Create($fn.Extent.Text))
+            }
+        }
+        $defaultRoots = @(Get-AsanStageRootList)
+        Assert-Equal ($defaultRoots.Count -ge 2) $true 'Default launcher staging provides at least one secondary local fallback root'
+        Assert-Equal ($defaultRoots[0] -ieq 'C:\Users\Public\AsanNetCfg\sessions') $true 'Primary staging root remains C:\Users\Public\AsanNetCfg\sessions'
+
+        [void][IO.Directory]::CreateDirectory($stageFixture)
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $strictAclText = "O:$($sid)D:P(A;OICI;FA;;;$sid)"
+        $strictAcl = [Security.AccessControl.DirectorySecurity]::new()
+        $strictAcl.SetSecurityDescriptorSddlForm($strictAclText)
+
+        # Pre-create primary root with an extra Everyone Read ACE so SDDL validation rejects it.
+        $permissiveAcl = [Security.AccessControl.DirectorySecurity]::new()
+        $permissiveAcl.SetSecurityDescriptorSddlForm("O:$($sid)D:P(A;OICI;FA;;;$sid)(A;OICI;FR;;;WD)")
+        [void][IO.Directory]::CreateDirectory($badPrimary, $permissiveAcl)
+
+        $psMarker = '##__POWERSHELL_' + 'PAYLOAD__'
+        $payloadLine = 'if (-not [IO.Directory]::Exists($env:ASAN_STAGE_DIR)) { exit 3 }; exit 0' + (' ' * 30)
+        [IO.File]::WriteAllText($miniBat, "@echo off`r`n$psMarker`r`n$payloadLine`r`n", [Text.UTF8Encoding]::new($false))
+
+        $sessionOut = @(Invoke-AsanSession -OriginalPath $miniBat -Roots @($badPrimary, $goodSecondary) -Security $strictAcl -Cli 3>&1)
+        $rc = $sessionOut[-1]
+        $sddlWarns = @($sessionOut | Where-Object { $_ -is [Management.Automation.WarningRecord] -and $_.Message -match 'Unexpected owner or permissions' })
+        Assert-Equal $rc 0 'Invoke-AsanSession succeeds via secondary local root when primary SDDL mismatches'
+        Assert-Equal ($sddlWarns.Count -eq 1) $true 'Primary root SDDL mismatch is detected and skipped'
+        Assert-Equal ([IO.Directory]::Exists($goodSecondary)) $true 'Secondary local staging root is created on verified fixed disk'
+        Assert-Equal @([IO.Directory]::EnumerateDirectories($goodSecondary, 'run_*')).Count 0 'Secondary staging root cleans up its run session upon exit'
+    } finally {
+        if ([IO.Directory]::Exists($stageFixture)) { [IO.Directory]::Delete($stageFixture, $true) }
+    }
+}
 
 if (Get-Module -ListAvailable PSScriptAnalyzer) {
     $scanPaths = (Join-Path $root 'src'), $PSScriptRoot

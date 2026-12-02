@@ -58,6 +58,11 @@ function Reset-WiredAdapter {
 
 function Test-AsanActivationPing {
     param([string]$Gateway)
+    $missingPing = @(Get-AsanMissingSiteSetting -Feature 'Ping')
+    if ($missingPing.Count -gt 0) {
+        Write-Warning "개통 Ping 점검에 필요한 현장 설정이 누락되었습니다: $($missingPing -join ', ')"
+        return $false
+    }
     $targets = [ordered]@{ '게이트웨이' = $Gateway; 'DNS' = $FixedDnsPrimary; '백업서버' = $BackupServerIp }
     $allPassed = $true
     $ping = New-Object System.Net.NetworkInformation.Ping
@@ -96,13 +101,14 @@ function Get-AsanActivationReport {
 function Show-AsanActivationCard {
     param($Nic, [string]$IpAddress, [string]$OldName, [string]$NewName)
     $report = Get-AsanActivationReport -Nic $Nic -IpAddress $IpAddress -OldName $OldName -NewName $NewName
+    $extLabel = if ($SupportExt) { $SupportExt } else { '미설정(ASAN_SUPPORT_EXTENSION)' }
 
     Write-Host ''
-    Write-Host "  ======================= [내선 $SupportExt 보고 카드] =======================" -ForegroundColor White -BackgroundColor DarkRed
+    Write-Host "  ======================= [내선 $extLabel 보고 카드] =======================" -ForegroundColor White -BackgroundColor DarkRed
     Write-Host "   적용 IP         $IpAddress" -ForegroundColor Yellow
     Write-Host "   물리 MAC 주소   $($report.MacAddress)" -ForegroundColor Yellow
     Write-Host "   구→신 관리번호  $($report.OldName) → $($report.NewName)" -ForegroundColor Yellow
-    Write-Host "   유지보수실(내선 $SupportExt)에 전화해 망분리 작업 MAC 등록 또는 IP 차단 해제를 요청하세요." -ForegroundColor White
+    Write-Host "   유지보수실(내선 $extLabel)에 전화해 망분리 작업 MAC 등록 또는 IP 차단 해제를 요청하세요." -ForegroundColor White
 }
 
 function Restart-WiredAdapterAndTestActivation {
@@ -142,6 +148,14 @@ function Set-AsanStaticIPv4 {
     if ($ifIdx -le 0 -or $TargetIp -eq '0.0.0.0' -or $TargetGw -eq '0.0.0.0' -or
         -not (Test-ValidIPv4 -Ip $TargetIp) -or -not (Test-ValidIPv4 -Ip $TargetGw)) {
         Write-Warning '어댑터 인덱스, IPv4 주소 또는 게이트웨이가 올바르지 않습니다.'
+        if ($Detailed) { return [pscustomobject]@{ Status = 'Failed' } }
+        return $false
+    }
+
+    $neededCfg = if ($IsWifi) { @('Dns', 'Wifi') } else { @('Dns') }
+    $missingCfg = @(Get-AsanMissingSiteSetting -Feature $neededCfg)
+    if ($missingCfg.Count -gt 0) {
+        Write-Warning "고정 IPv4/DNS 적용에 필요한 현장 설정이 누락되었습니다: $($missingCfg -join ', ')"
         if ($Detailed) { return [pscustomobject]@{ Status = 'Failed' } }
         return $false
     }

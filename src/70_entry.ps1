@@ -5,11 +5,6 @@ $script:AsanRebootRequested = $false
 $script:AsanHiddenConsole = $null
 $runConsole = $args -contains '--cli'
 try {
-    if (-not (Test-ValidIPv4 $FixedDnsPrimary) -or -not (Test-ValidIPv4 $FixedDnsSecond) -or
-        -not (Test-ValidIPv4 $BackupServerIp) -or $TargetWifiSSID -notmatch '\A[^"\p{Cc}]+\z' -or
-        $SupportExt -notmatch '\A[0-9]{1,8}\z') {
-        throw '시스템 환경 변수 ASAN_DNS_PRIMARY, ASAN_DNS_SECONDARY, ASAN_WIFI_SSID, ASAN_BACKUP_SERVER, ASAN_SUPPORT_EXTENSION을 확인하세요.'
-    }
     if ($runConsole) {
         Start-AsanConsole
     } else {

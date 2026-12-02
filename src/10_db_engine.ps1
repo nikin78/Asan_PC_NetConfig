@@ -690,7 +690,7 @@ function Write-AssetDbBatch {
             [IO.File]::Move($tempPath, $TargetPath)
             return
         }
-        for ($attempt = 1; $attempt -le 4; $attempt++) {
+        for ($attempt = 1; $attempt -le 6; $attempt++) {
             try {
                 if ($BackupPath) { [IO.File]::Replace($tempPath, $TargetPath, $BackupPath) }
                 else { [IO.File]::Replace($tempPath, $TargetPath, [NullString]::Value) }
@@ -698,7 +698,7 @@ function Write-AssetDbBatch {
             } catch [IO.IOException] {
                 # Sharing/lock violations and ERROR_UNABLE_TO_REMOVE_REPLACED preserve both paths.
                 $errorCode = $_.Exception.GetBaseException().HResult -band 0xFFFF
-                if ($attempt -eq 4 -or $errorCode -notin 32, 33, 1175) { throw }
+                if ($attempt -eq 6 -or $errorCode -notin 32, 33, 1175) { throw }
                 Start-Sleep -Milliseconds (150 * $attempt)
             }
         }
@@ -717,7 +717,8 @@ function Save-AssetDbUpdate {
         $backup = "$target.$stamp.$([guid]::NewGuid().ToString('N')).bak"
     } else {
         $source = $SelfBatPath
-        $fileName = "Asan_PC_NetConfig_Updated_$(Get-Date -Format 'yyyyMMdd').bat"
+        $verTag = if ($script:AppVersion) { $script:AppVersion } else { $AppVersion }
+        $fileName = "Asan_PC_NetConfig_${verTag}_Updated_$(Get-Date -Format 'yyyyMMdd').bat"
         $target = $null
         foreach ($folder in [Environment]::GetFolderPath('DesktopDirectory'), [Environment]::GetFolderPath('CommonDesktopDirectory')) {
             if (-not $folder) { continue }

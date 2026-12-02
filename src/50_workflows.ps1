@@ -2,6 +2,8 @@
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='The console entry point delegates mutations to interactive workflows.', Scope='Function', Target='^Start-AsanConsole$')]
 param()
 
+$script:NetClientRegistration = $null
+
 function Select-AssetDbMatch {
     param([string]$OldId, [string]$IpAddress)
     $match = Find-AssetRecord -OldId $OldId -IpAddress $IpAddress
@@ -20,7 +22,7 @@ function Select-AssetDbMatch {
         if (-not $choice) { return $match }
         $number = 0
         if ([int]::TryParse($choice, [ref]$number) -and $number -ge 1 -and $number -le $match.Candidates.Count) {
-            return [pscustomobject]@{ Found = $true; MatchBy = 'IP주소 후보 선택'; Record = $match.Candidates[$number - 1] }
+            return [pscustomobject]@{ Found = $true; MatchBy = 'IP주소 후보 선택'; Record = $match.Candidates[$number - 1]; Candidates = @() }
         }
         Write-Host '  목록에 있는 번호를 입력하세요.' -ForegroundColor Yellow
     }
@@ -84,12 +86,21 @@ function Save-AsanNetworkBackup {
             $tempFile.Flush($true)
         } finally { $tempFile.Dispose() }
         if ([IO.File]::Exists($namedFile)) {
-            [IO.File]::Replace($tempPath, $namedFile, [NullString]::Value)
+            for ($attempt = 1; $attempt -le 6; $attempt++) {
+                try {
+                    [IO.File]::Replace($tempPath, $namedFile, [NullString]::Value)
+                    break
+                } catch [IO.IOException] {
+                    $errorCode = $_.Exception.GetBaseException().HResult -band 0xFFFF
+                    if ($attempt -eq 6 -or $errorCode -notin 32, 33, 1175) { throw }
+                    Start-Sleep -Milliseconds (80 * $attempt)
+                }
+            }
         } else {
             [IO.File]::Move($tempPath, $namedFile)
         }
     } finally {
-        [IO.File]::Delete($tempPath)
+        if ([IO.File]::Exists($tempPath)) { [IO.File]::Delete($tempPath) }
     }
 
     return $namedFile
@@ -124,7 +135,8 @@ function Invoke-NetConfigBackup {
     }
     Write-Host '   * IPv4 주소   : ' -NoNewline -ForegroundColor Gray; Write-Host "$($cur.IPAddress)$dhcpTag" -ForegroundColor Yellow
     Write-Host '   * 게이트웨이  : ' -NoNewline -ForegroundColor Gray; Write-Host "$($cur.Gateway) (실제 서브넷: $($cur.ActualSubnetMask))" -ForegroundColor White
-    Write-Host '   * 기본/보조DNS: ' -NoNewline -ForegroundColor Gray; Write-Host "$FixedDnsPrimary / $FixedDnsSecond (아산 고정)" -ForegroundColor White
+    $dnsBackupText = if ($FixedDnsPrimary -and $FixedDnsSecond) { "$FixedDnsPrimary / $FixedDnsSecond (아산 고정)" } else { '미설정 (환경변수 또는 site.local.json 필요)' }
+    Write-Host '   * 기본/보조DNS: ' -NoNewline -ForegroundColor Gray; Write-Host $dnsBackupText -ForegroundColor $(if ($FixedDnsPrimary -and $FixedDnsSecond) { 'White' } else { 'Yellow' })
 
     $nc6 = Get-NetClient6Info
     $backupOldId = Get-PreferredOldAssetName -ComputerName $cur.ComputerName -NetClientAssetId $nc6.NetClientAssetId
@@ -286,6 +298,12 @@ function Invoke-AsanActivationCheck {
 }
 
 function Invoke-DashboardWiredReset {
+    $missingPing = @(Get-AsanMissingSiteSetting -Feature 'Ping')
+    if ($missingPing.Count -gt 0) {
+        Write-Warning "개통 점검을 실행하려면 현장 설정이 필요합니다: $($missingPing -join ', ') (환경변수 또는 site.local.json 확인)"
+        [void](([string](Read-Host '  Enter를 누르면 메인 메뉴로 돌아갑니다')).Trim())
+        return
+    }
     $nic = Get-TargetNetAdapter -PreferredType 'WIRED'
     if (-not $nic) {
         Write-Warning '리셋할 유선 어댑터가 없습니다.'
@@ -593,7 +611,8 @@ function Invoke-NetConfigRestore {
         Write-Host ''
         Write-Host '  [아산병원 표준 고정 항목 (자동 적용)]' -ForegroundColor Gray
         Write-Host "   * 서브넷 마스크            : $FixedSubnetMask (고정)" -ForegroundColor DarkGray
-        Write-Host "   * 기본 / 보조 DNS          : $FixedDnsPrimary / $FixedDnsSecond (고정)" -ForegroundColor DarkGray
+        $dnsTargetText = if ($FixedDnsPrimary -and $FixedDnsSecond) { "$FixedDnsPrimary / $FixedDnsSecond (고정)" } else { '미설정 (적용 전 환경변수 또는 site.local.json 설정 필요)' }
+        Write-Host "   * 기본 / 보조 DNS          : $dnsTargetText" -ForegroundColor $(if ($FixedDnsPrimary -and $FixedDnsSecond) { 'DarkGray' } else { 'Yellow' })
         Write-Host '==========================================================================' -ForegroundColor Cyan
         Write-Host '  * 수정: [1] 이름 / [2] 작업그룹 / [3] IPv4 / [4] 어댑터 / [5] 게이트웨이 / [R] 재탐색' -ForegroundColor White
         Write-Host '  * 적용: [Enter] 또는 [A] 누르면 복원 절차 시작' -ForegroundColor Green
@@ -603,6 +622,14 @@ function Invoke-NetConfigRestore {
         $editChoice = ([string](Read-Host '  선택 (1-5 수정 / R 재탐색 / Enter 또는 A = 적용 / Q = 취소)')).Trim()
 
         if ([string]::IsNullOrWhiteSpace($editChoice) -or $editChoice -ieq 'A') {
+            $reqFeatures = if ($isWifiMode) { @('Dns', 'Wifi', 'Ping') } else { @('Dns', 'Ping') }
+            $missingApply = @(Get-AsanMissingSiteSetting -Feature $reqFeatures)
+            if ($missingApply.Count -gt 0) {
+                Write-Host "  [현장 설정 필요] 적용 작업을 위해 다음 설정이 필요합니다: $($missingApply -join ', ')" -ForegroundColor Red
+                Write-Host '  -> 환경변수(Process/User/Machine) 또는 실행 폴더 site.local.json을 설정한 뒤 다시 실행하세요.' -ForegroundColor Yellow
+                [void](([string](Read-Host '  Enter를 누르면 확인 화면으로 돌아갑니다')).Trim())
+                continue
+            }
             if (-not (Test-ValidIPv4 -Ip $targetIp) -or $targetIp -eq '0.0.0.0') {
                 Write-Host '  [오류] 유효한 IPv4 주소가 아닙니다. [3]번을 눌러 IPv4 주소를 입력하세요.' -ForegroundColor Red
                 Start-Sleep -Seconds 2
@@ -632,7 +659,7 @@ function Invoke-NetConfigRestore {
                     $oldGw = ''
                     break
                 }
-                Write-Host '  [오류] 올바른 IPv4 형식(예: 192.0.2.152.103)으로 입력하세요.' -ForegroundColor Red
+                Write-Host '  [오류] 올바른 IPv4 형식(예: 192.0.2.103)으로 입력하세요.' -ForegroundColor Red
             }
         } elseif ($editChoice -eq '5') {
             while ($true) {
@@ -645,7 +672,7 @@ function Invoke-NetConfigRestore {
                     $oldGw = $newGw
                     break
                 }
-                Write-Host '  [오류] 올바른 IPv4 형식(예: 192.0.2.152.1 또는 .254)으로 입력하세요.' -ForegroundColor Red
+                Write-Host '  [오류] 올바른 IPv4 형식(예: 192.0.2.1 또는 .254)으로 입력하세요.' -ForegroundColor Red
             }
         } elseif ($editChoice -eq '4') {
             $allNics = @(Get-ValidAsanAdapter -TypeFilter 'ALL')
@@ -949,6 +976,12 @@ function Start-AsanConsole {
 
         if ($info.IsCableUnplugged) {
             Write-Host '  [경고!] 유선 랜선(LAN 케이블)이 물리적으로 연결되어 있지 않습니다!      ' -ForegroundColor White -BackgroundColor Red
+            Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
+        }
+        $missingAll = @(Get-AsanMissingSiteSetting -Feature 'All')
+        if ($missingAll.Count -gt 0) {
+            Write-Host "  [설정 안내] 미설정 현장 항목: $($missingAll -join ', ')" -ForegroundColor Yellow
+            Write-Host '              (백업·DB 조회·DB 갱신은 가능하며, IP 적용·Ping 점검 시 환경변수/site.local.json이 필요합니다.)' -ForegroundColor DarkYellow
             Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
         }
 

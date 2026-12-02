@@ -1,6 +1,7 @@
 dist/
 reference/
 .handoff/
+config/site.local.json
 data/*.csv
 !data/Asan_AssetDB.sample.csv
 *.log

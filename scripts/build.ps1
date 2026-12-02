@@ -5,12 +5,15 @@
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -EmbedDb
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -SiteConfig .\config\site.local.json
 # ============================================================================
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
 param(
     [string]$ProjectRoot = '',
     [string]$OutputPath  = '',
     [string]$AssetDbPath = '',
+    [Alias('SiteConfigPath')]
+    [string]$SiteConfig  = '',
     [switch]$EmbedDb
 )
 
@@ -20,15 +23,13 @@ $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
     $ProjectRoot = Split-Path -Parent $PSScriptRoot
 }
-if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-    $OutputPath = Join-Path $ProjectRoot 'dist\Asan_PC_NetConfig.bat'
-}
 
 $srcDir       = Join-Path $ProjectRoot 'src'
 $dataCsv      = if ($AssetDbPath) { $AssetDbPath } else { Join-Path $ProjectRoot 'data\Asan_AssetDB.csv' }
 $launcherPath = Join-Path $srcDir 'launcher.bat'
 $versionPath  = Join-Path $ProjectRoot 'VERSION'
 $versionToken = '@ASAN_VERSION@'
+$siteToken    = '@ASAN_SITE_CONFIG@'
 
 if (-not (Test-Path -LiteralPath $launcherPath)) {
     throw "Required launcher file not found: $launcherPath"
@@ -39,6 +40,77 @@ if ($version -cnotmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]
     throw 'VERSION must contain an ASCII SemVer version.'
 }
 $appVersion = 'v' + $version.Trim()
+if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+    $OutputPath = Join-Path $ProjectRoot ("dist\Asan_PC_NetConfig_$appVersion.bat")
+}
+
+function Test-BuildIPv4 {
+    param([string]$Address)
+    if ([string]::IsNullOrWhiteSpace($Address)) { return $false }
+    $trimmed = $Address.Trim()
+    if ($trimmed -eq '0.0.0.0' -or $trimmed -notmatch '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$') { return $false }
+    foreach ($octet in @($matches[1], $matches[2], $matches[3], $matches[4])) {
+        $num = [int]$octet
+        if ($num -lt 0 -or $num -gt 255) { return $false }
+    }
+    return $true
+}
+
+function ConvertTo-EmbeddedSiteConfig {
+    param([string]$Path)
+    $rawJson = [IO.File]::ReadAllText($Path, [Text.UTF8Encoding]::new($false, $true))
+    $parsed = $rawJson | ConvertFrom-Json
+    if (-not $parsed) { throw "Site config JSON is empty or invalid: $Path" }
+
+    $aliases = [ordered]@{
+        ASAN_DNS_PRIMARY       = @('ASAN_DNS_PRIMARY', 'DnsPrimary')
+        ASAN_DNS_SECONDARY     = @('ASAN_DNS_SECONDARY', 'DnsSecondary')
+        ASAN_WIFI_SSID         = @('ASAN_WIFI_SSID', 'WifiSsid', 'TargetWifiSSID')
+        ASAN_BACKUP_SERVER     = @('ASAN_BACKUP_SERVER', 'BackupServer', 'BackupServerIp')
+        ASAN_SUPPORT_EXTENSION = @('ASAN_SUPPORT_EXTENSION', 'SupportExtension', 'SupportExt')
+    }
+    $clean = [ordered]@{}
+    foreach ($key in $aliases.Keys) {
+        $val = ''
+        foreach ($candidateName in $aliases[$key]) {
+            $prop = $parsed.PSObject.Properties[$candidateName]
+            if ($prop -and $null -ne $prop.Value) {
+                $trimmed = ([string]$prop.Value).Trim()
+                if ($trimmed) { $val = $trimmed; break }
+            }
+        }
+        $valid = switch ($key) {
+            'ASAN_DNS_PRIMARY'       { Test-BuildIPv4 -Address $val }
+            'ASAN_DNS_SECONDARY'     { Test-BuildIPv4 -Address $val }
+            'ASAN_BACKUP_SERVER'     { Test-BuildIPv4 -Address $val }
+            'ASAN_WIFI_SSID'         { $val -match '\A[^"\p{Cc}]+\z' }
+            'ASAN_SUPPORT_EXTENSION' { $val -match '\A[0-9]{1,8}\z' }
+        }
+        if (-not $valid) {
+            throw "Invalid or missing site config field '$key' in: $Path"
+        }
+        $clean[$key] = $val
+    }
+    $compact = $clean | ConvertTo-Json -Compress
+    return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($compact))
+}
+
+$siteConfigFile = ''
+$embeddedSiteB64 = ''
+if ($PSBoundParameters.ContainsKey('SiteConfig')) {
+    if ([string]::IsNullOrWhiteSpace($SiteConfig) -or -not (Test-Path -LiteralPath $SiteConfig -PathType Leaf)) {
+        throw "Specified -SiteConfig file was not found: $SiteConfig"
+    }
+    $siteConfigFile = (Get-Item -LiteralPath $SiteConfig).FullName
+} elseif ($EmbedDb) {
+    $defaultSitePath = Join-Path $ProjectRoot 'config\site.local.json'
+    if (Test-Path -LiteralPath $defaultSitePath -PathType Leaf) {
+        $siteConfigFile = $defaultSitePath
+    }
+}
+if ($siteConfigFile) {
+    $embeddedSiteB64 = ConvertTo-EmbeddedSiteConfig -Path $siteConfigFile
+}
 
 $moduleOrder = @(
     '00_config.ps1',
@@ -155,7 +227,11 @@ foreach ($mod in $moduleOrder) {
         if ([regex]::Matches($modText, '(?m)^\s*\$script:AppVersion\s*=\s*''@ASAN_VERSION@''\s*$').Count -ne 1) {
             throw '00_config.ps1 must contain one VERSION token in the AppVersion assignment.'
         }
+        if ([regex]::Matches($modText, '(?m)^\s*\$script:EmbeddedSiteConfig\s*=\s*''@ASAN_SITE_CONFIG@''\s*$').Count -ne 1) {
+            throw '00_config.ps1 must contain one SITE_CONFIG token in the EmbeddedSiteConfig assignment.'
+        }
         $modText = $modText.Replace($versionToken, $appVersion)
+        $modText = $modText.Replace($siteToken, $embeddedSiteB64)
     }
     [void]$psBuilder.AppendLine($modText.TrimEnd())
     [void]$psBuilder.AppendLine('')
@@ -181,11 +257,13 @@ if ($parseErrors -and $parseErrors.Count -gt 0) {
 if ($parseErrors) { throw "Invalid launcher bootstrap: $($parseErrors -join [Environment]::NewLine)" }
 
 # PowerShell 5.1 forbidden pattern checks
-if ($psPayload -match 'New-Object\s+\S+\(') {
-    throw "Forbidden PS 5.1 pattern detected: 'New-Object Type(arg)'. Use '-ArgumentList' instead."
-}
-if ($psPayload -match 'Import-Csv[^\r\n]*-LiteralPath') {
-    throw "Forbidden PS 5.1 pattern detected: 'Import-Csv -LiteralPath' is unsupported in PS 5.1."
+foreach ($codeBlock in @($psPayload, $bootstrap)) {
+    if ($codeBlock -match 'New-Object\s+\S+\(') {
+        throw "Forbidden PS 5.1 pattern detected: 'New-Object Type(arg)'. Use '-ArgumentList' instead."
+    }
+    if ($codeBlock -match 'Import-Csv[^\r\n]*-LiteralPath') {
+        throw "Forbidden PS 5.1 pattern detected: 'Import-Csv -LiteralPath' is unsupported in PS 5.1."
+    }
 }
 
 $stripped = Get-PsCodeText -Code $psPayload
@@ -299,11 +377,16 @@ if ($extractedPs.Trim().Length -lt 100) {
 }
 
 Write-Host ''
-Write-Host '  [BUILD OK] Asan_PC_NetConfig single-file .bat assembled and verified.' -ForegroundColor Green
+Write-Host "  [BUILD OK] Asan_PC_NetConfig $appVersion single-file .bat assembled and verified." -ForegroundColor Green
 Write-Host "   * Version         : $appVersion" -ForegroundColor White
 Write-Host "   * Output File     : $OutputPath" -ForegroundColor White
 Write-Host "   * File Size       : $([Math]::Round($writtenLength / 1KB, 1)) KB ($writtenLength bytes)" -ForegroundColor Cyan
 Write-Host "   * Loaded Modules  : $($loadedModules -join ', ')" -ForegroundColor Gray
+if ($siteConfigFile) {
+    Write-Host "   * Site Config     : Embedded 5 validated settings ($(Split-Path -Leaf $siteConfigFile))" -ForegroundColor Yellow
+} else {
+    Write-Host '   * Site Config     : Not included (Runtime env / site.local.json mode; pass -EmbedDb or -SiteConfig)' -ForegroundColor DarkGray
+}
 if ($EmbedDb) {
     Write-Host "   * Embedded DB     : $dbRecordCount records, $($gzBytes.Length) gzip bytes, $dbEmbeddedBytes Base64 bytes" -ForegroundColor Yellow
 } else {

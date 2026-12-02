@@ -10,10 +10,10 @@
 - 아래 파일의 전체 본문은 절대 읽지 않는다:
   - `data/Asan_AssetDB.csv` (스키마 확인 시 헤더만 조회)
   - `reference/Asan_PC_NetConfig_v5.1.txt` (구버전 레거시)
-  - `dist/Asan_PC_NetConfig.bat` (빌드 결과물)
+  - `dist/Asan_PC_NetConfig*.bat` (빌드 결과물, 예: `dist/Asan_PC_NetConfig_v0.9.2.bat`)
 
 ## 3. 절대 준수 기술·보안·도메인 제약
-- **Zero USB Write & 흔적 제거:** USB·공유폴더(원본 경로)에 1바이트도 쓰지 않는다. 스테이징은 로컬 `C:\Users\Public\AsanNetCfg`만 사용하고 정상 종료 시 완전 삭제한다. 내장 DB는 디스크에 풀지 않고 RAM(`MemoryStream` + `GZipStream`)에서만 해제한다.
+- **Zero USB Write & 흔적 제거:** USB·공유폴더(원본 경로)에 1바이트도 쓰지 않는다. 스테이징은 로컬 `C:\Users\Public\AsanNetCfg`(1차 실패 시 `ProgramData\AsanNetCfg` 등 검증된 고정 로컬 디스크 폴백)만 사용하고 정상 종료 시 세션 폴더를 완전 삭제한다. 내장 DB는 디스크에 풀지 않고 RAM(`MemoryStream` + `GZipStream`)에서만 해제한다.
 - **배치 헤더(`src/launcher.bat`):** Pure ASCII, CRLF, 캐럿(`^`)·파이프(`|`) 금지, `rem` 내 `.csv`/`&` 금지, 마커 분할 결합(`'##__POWERSHELL_'+'PAYLOAD__'`, `'##__EMBEDDED_'+'ASSET_DB__'`). 최종 배포 `.bat`은 **UTF-8(No BOM) + CRLF**.
 - **PowerShell 5.1 / C# 5.0 엄격 호환:**
   - `New-Object Type($arg)` 금지(반드시 `-ArgumentList`), `Import-Csv -LiteralPath` 금지, PS 7+ 문법(`?:`, `??`, `&&`, `||`, `-AsByteStream`) 금지.
@@ -21,7 +21,7 @@
   - `netsh interface ipv4`는 숫자 `InterfaceIndex`, `netsh wlan`은 `Invoke-NativeCommandCP949`, 모든 `Read-Host`는 `([string](Read-Host ...)).Trim()`.
 - **WMI 손상 PC 대응:** 골든 이미지 복제 PC에서 `Win32_ComputerSystem`, `NetAdapter`, `NetTCPIP` CIM 호출 실패 시 크래시 없이 레지스트리/.NET/`netsh` 폴백으로 동작해야 한다.
 - **도메인·자산 DB 고정 규칙:**
-  - 네트워크는 /24를 사용한다. DNS, Wi-Fi SSID, 연결 확인 서버, 지원 내선은 승인된 현장값을 Windows 시스템 환경 변수로 제공한다 (README 참조).
+  - 네트워크는 /24를 사용한다. DNS, Wi-Fi SSID, 연결 확인 서버, 지원 내선은 `Process → User → Machine 환경 변수 → 실행 폴더 site.local.json → -EmbedDb/-SiteConfig 내장 기본값` 순으로 로드하며, Git 추적 파일에는 `config/site.sample.json` 더미 값만 유지한다 (README 참조).
   - 기종 분류: 재활용(`S8, S9, D1, H1, H2, H7` + **2024년형 `C24xxxxH3`**) / 폐기(`S5, H4, H5, H6, H8, S4, H0, HS, HD` + **구형 `C13/C14xxxxH3`**).
   - 끝자리 `_` 자동 제거, `DB_IP` 중복(216개 IP) 시 첫 1건 맹목 덮어쓰기 금지(다건 매칭 시 사용자 선택 또는 명확 안내).
   - Find-AsanWifiSetupExe는 지정된 하위 폴더의 제한된 깊이만 탐색한다.

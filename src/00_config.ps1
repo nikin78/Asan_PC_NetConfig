@@ -14,13 +14,15 @@ if ($script:AppVersion -ceq ('@ASAN_' + 'VERSION@')) {
     $versionPath = Join-Path (Split-Path -Parent $sourceDirectory) 'VERSION'
     $script:AppVersion = 'v' + [IO.File]::ReadAllText($versionPath, [Text.Encoding]::ASCII).Trim()
 }
+$script:EmbeddedSiteConfig = '@ASAN_SITE_CONFIG@'
 $script:FixedSubnetMask = '255.255.255.0'
 $script:FixedPrefixLen  = 24
-$script:FixedDnsPrimary = ([string][Environment]::GetEnvironmentVariable('ASAN_DNS_PRIMARY', 'Machine')).Trim()
-$script:FixedDnsSecond = ([string][Environment]::GetEnvironmentVariable('ASAN_DNS_SECONDARY', 'Machine')).Trim()
-$script:TargetWifiSSID = ([string][Environment]::GetEnvironmentVariable('ASAN_WIFI_SSID', 'Machine')).Trim()
-$script:BackupServerIp = ([string][Environment]::GetEnvironmentVariable('ASAN_BACKUP_SERVER', 'Machine')).Trim()
-$script:SupportExt = ([string][Environment]::GetEnvironmentVariable('ASAN_SUPPORT_EXTENSION', 'Machine')).Trim()
+$script:FixedDnsPrimary = ''
+$script:FixedDnsSecond  = ''
+$script:TargetWifiSSID  = ''
+$script:BackupServerIp  = ''
+$script:SupportExt      = ''
+$script:SiteConfigSources = @{}
 
 # 기종 분류 (H3는 관리번호의 취득 연도에 따라 분류)
 $script:RecycleModels   = @('S8', 'S9', 'D1', 'H1', 'H2', 'H7')
@@ -32,13 +34,17 @@ $script:RawAssetRegex   = '^C\d{6}[A-Z]\d_*$'
 
 # The bootstrap passes staging paths to the application process.
 $script:StageDir = [string]$env:ASAN_STAGE_DIR
+if ($script:AsanStageLease) {
+    $script:AsanStageLease.Dispose()
+    $script:AsanStageLease = $null
+}
 if ($script:StageDir) {
     # Keep the session active even if the bootstrap is terminated during the GUI.
     $script:AsanStageLease = [IO.File]::Open((Join-Path $script:StageDir 'session.lock'), 'Open', 'Read', 'ReadWrite')
 }
 $script:SelfBatPath = [string]$env:ASAN_SELF_PATH
 $script:OriginalSelfPath = [string]$env:ASAN_ORIGINAL_SELF_PATH
-$script:OriginalLaunchDir = if ($OriginalSelfPath) { [IO.Path]::GetDirectoryName($OriginalSelfPath) } else { '' }
+$script:OriginalLaunchDir = if ($script:OriginalSelfPath) { [string][IO.Path]::GetDirectoryName($script:OriginalSelfPath) } else { '' }
 
 # 블루투스 / 가상 / VPN / 터널 어댑터 강력 제외 패턴
 $script:ExcludedNicPattern = '(?i)Bluetooth|블루투스|Personal Area Network|BTH\\|Loopback|vEthernet|VMware|VirtualBox|Hyper-V|Virtual|Wi-Fi Direct|TAP-Windows|Wintun|WireGuard|OpenVPN|VPN|WAN Miniport|Teredo|ISATAP|6to4|Npcap|Cisco AnyConnect|Fortinet|Pulse|Juniper|Check Point|Mobile Broadband|WWAN|RNDIS'
@@ -124,9 +130,168 @@ function Test-ValidIPv4 {
     return $true
 }
 
+function Test-AsanSiteSettingValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$Key,
+        [AllowEmptyString()][string]$Value
+    )
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $trimmed = $Value.Trim()
+    switch ($Key) {
+        'ASAN_DNS_PRIMARY'       { return ((Test-ValidIPv4 -Ip $trimmed) -and $trimmed -ne '0.0.0.0') }
+        'ASAN_DNS_SECONDARY'     { return ((Test-ValidIPv4 -Ip $trimmed) -and $trimmed -ne '0.0.0.0') }
+        'ASAN_BACKUP_SERVER'     { return ((Test-ValidIPv4 -Ip $trimmed) -and $trimmed -ne '0.0.0.0') }
+        'ASAN_WIFI_SSID'         { return ($trimmed -match '\A[^"\p{Cc}]+\z') }
+        'ASAN_SUPPORT_EXTENSION' { return ($trimmed -match '\A[0-9]{1,8}\z') }
+    }
+    return $false
+}
+
+function Get-AsanEnvironmentValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][ValidateSet('Process', 'User', 'Machine')][string]$Scope
+    )
+    return [string][Environment]::GetEnvironmentVariable($Name, $Scope)
+}
+
+function Read-AsanSiteConfigMap {
+    param([string]$JsonText)
+    $result = @{}
+    if ([string]::IsNullOrWhiteSpace($JsonText)) { return $result }
+    try {
+        $parsed = $JsonText | ConvertFrom-Json
+        if (-not $parsed) { return $result }
+        $aliases = @{
+            ASAN_DNS_PRIMARY       = @('ASAN_DNS_PRIMARY', 'DnsPrimary')
+            ASAN_DNS_SECONDARY     = @('ASAN_DNS_SECONDARY', 'DnsSecondary')
+            ASAN_WIFI_SSID         = @('ASAN_WIFI_SSID', 'WifiSsid', 'TargetWifiSSID')
+            ASAN_BACKUP_SERVER     = @('ASAN_BACKUP_SERVER', 'BackupServer', 'BackupServerIp')
+            ASAN_SUPPORT_EXTENSION = @('ASAN_SUPPORT_EXTENSION', 'SupportExtension', 'SupportExt')
+        }
+        foreach ($canonical in $aliases.Keys) {
+            foreach ($name in $aliases[$canonical]) {
+                $prop = $parsed.PSObject.Properties[$name]
+                if ($prop -and $null -ne $prop.Value) {
+                    $val = ([string]$prop.Value).Trim()
+                    if ($val) {
+                        $result[$canonical] = $val
+                        break
+                    }
+                }
+            }
+        }
+    } catch {
+        Write-Verbose "사이트 설정 JSON 파싱 건너뜀: $($_.Exception.Message)"
+    }
+    return $result
+}
+
+function Initialize-AsanSiteConfig {
+    param(
+        [string]$LaunchDir = $script:OriginalLaunchDir,
+        [string]$EmbeddedPayload = $script:EmbeddedSiteConfig
+    )
+    $localMap = @{}
+    if (-not [string]::IsNullOrWhiteSpace($LaunchDir)) {
+        foreach ($rel in 'site.local.json', 'config\site.local.json') {
+            try {
+                $candidatePath = Join-Path $LaunchDir $rel
+                if ([IO.File]::Exists($candidatePath)) {
+                    $localMap = Read-AsanSiteConfigMap -JsonText ([IO.File]::ReadAllText($candidatePath, [Text.Encoding]::UTF8))
+                    break
+                }
+            } catch {
+                Write-Verbose "실행 폴더 site.local.json 로드 건너뜀: $($_.Exception.Message)"
+            }
+        }
+    }
+
+    $embeddedMap = @{}
+    $siteToken = '@ASAN_' + 'SITE_CONFIG@'
+    if (-not [string]::IsNullOrWhiteSpace($EmbeddedPayload) -and $EmbeddedPayload -cne $siteToken) {
+        try {
+            $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($EmbeddedPayload.Trim()))
+            $embeddedMap = Read-AsanSiteConfigMap -JsonText $decoded
+        } catch {
+            Write-Verbose "내장 사이트 설정 디코딩 건너뜀: $($_.Exception.Message)"
+        }
+    }
+
+    $keys = @('ASAN_DNS_PRIMARY', 'ASAN_DNS_SECONDARY', 'ASAN_WIFI_SSID', 'ASAN_BACKUP_SERVER', 'ASAN_SUPPORT_EXTENSION')
+    $resolved = @{}
+    $sources = @{}
+    foreach ($key in $keys) {
+        $resolved[$key] = ''
+        $sources[$key] = 'Missing'
+        $candidates = @(
+            @{ Source = 'Process';   Value = Get-AsanEnvironmentValue -Name $key -Scope 'Process' }
+            @{ Source = 'User';      Value = Get-AsanEnvironmentValue -Name $key -Scope 'User' }
+            @{ Source = 'Machine';   Value = Get-AsanEnvironmentValue -Name $key -Scope 'Machine' }
+            @{ Source = 'LocalJson'; Value = [string]$localMap[$key] }
+            @{ Source = 'Embedded';  Value = [string]$embeddedMap[$key] }
+        )
+        foreach ($cand in $candidates) {
+            $val = ([string]$cand.Value).Trim()
+            if (Test-AsanSiteSettingValue -Key $key -Value $val) {
+                $resolved[$key] = $val
+                $sources[$key] = $cand.Source
+                break
+            }
+        }
+    }
+
+    $script:FixedDnsPrimary   = $resolved['ASAN_DNS_PRIMARY']
+    $script:FixedDnsSecond    = $resolved['ASAN_DNS_SECONDARY']
+    $script:TargetWifiSSID    = $resolved['ASAN_WIFI_SSID']
+    $script:BackupServerIp    = $resolved['ASAN_BACKUP_SERVER']
+    $script:SupportExt        = $resolved['ASAN_SUPPORT_EXTENSION']
+    $script:SiteConfigSources = $sources
+}
+
+function Get-AsanMissingSiteSetting {
+    param(
+        [ValidateSet('All', 'Dns', 'Wifi', 'Ping', 'Support')]
+        [string[]]$Feature = @('All')
+    )
+    $need = [Collections.Generic.List[string]]::new()
+    $all = $Feature -contains 'All'
+    if ($all -or $Feature -contains 'Dns') {
+        $need.Add('ASAN_DNS_PRIMARY')
+        $need.Add('ASAN_DNS_SECONDARY')
+    }
+    if ($all -or $Feature -contains 'Wifi') {
+        if (-not $need.Contains('ASAN_WIFI_SSID')) { $need.Add('ASAN_WIFI_SSID') }
+    }
+    if ($all -or $Feature -contains 'Ping') {
+        if (-not $need.Contains('ASAN_DNS_PRIMARY')) { $need.Add('ASAN_DNS_PRIMARY') }
+        if (-not $need.Contains('ASAN_BACKUP_SERVER')) { $need.Add('ASAN_BACKUP_SERVER') }
+    }
+    if ($all -or $Feature -contains 'Support') {
+        if (-not $need.Contains('ASAN_SUPPORT_EXTENSION')) { $need.Add('ASAN_SUPPORT_EXTENSION') }
+    }
+
+    $current = @{
+        ASAN_DNS_PRIMARY       = $script:FixedDnsPrimary
+        ASAN_DNS_SECONDARY     = $script:FixedDnsSecond
+        ASAN_WIFI_SSID         = $script:TargetWifiSSID
+        ASAN_BACKUP_SERVER     = $script:BackupServerIp
+        ASAN_SUPPORT_EXTENSION = $script:SupportExt
+    }
+    $missing = [Collections.Generic.List[string]]::new()
+    foreach ($key in $need) {
+        if (-not (Test-AsanSiteSettingValue -Key $key -Value $current[$key])) {
+            $missing.Add($key)
+        }
+    }
+    return $missing.ToArray()
+}
+
+Initialize-AsanSiteConfig
+
 function Convert-PrefixToSubnetMask {
     param([int]$PrefixLength)
-    if ($PrefixLength -lt 0 -or $PrefixLength -gt 32) { return $FixedSubnetMask }
+    if ($PrefixLength -lt 0 -or $PrefixLength -gt 32) { return $script:FixedSubnetMask }
     $octets = New-Object int[] 4
     $rem = $PrefixLength
     for ($i = 0; $i -lt 4; $i++) {
@@ -149,15 +314,15 @@ function Test-AsanAssetName {
         return [pscustomobject]@{ IsValidFormat = $false; Normalized = ''; ModelCode = 'N/A'; Category = 'INVALID' }
     }
     $u = ($Name.Trim().ToUpperInvariant() -replace '_+$', '')
-    $rx = if ($StrictNew) { $NewAssetRegex } else { $OldAssetRegex }
+    $rx = if ($StrictNew) { $script:NewAssetRegex } else { $script:OldAssetRegex }
     if ($u -match $rx) {
         $modelCode = $matches[1]
         $category = 'OTHER'
         if ($modelCode -eq 'H3') {
             $category = if ($u.StartsWith('C24')) { 'RECYCLE' } else { 'DISPOSAL' }
         }
-        elseif ($DisposalModels -contains $modelCode) { $category = 'DISPOSAL' }
-        elseif ($RecycleModels -contains $modelCode) { $category = 'RECYCLE' }
+        elseif ($script:DisposalModels -contains $modelCode) { $category = 'DISPOSAL' }
+        elseif ($script:RecycleModels -contains $modelCode) { $category = 'RECYCLE' }
         return [pscustomobject]@{ IsValidFormat = $true; Normalized = $u; ModelCode = $modelCode; Category = $category }
     }
     return [pscustomobject]@{ IsValidFormat = $false; Normalized = $u; ModelCode = 'N/A'; Category = 'INVALID' }

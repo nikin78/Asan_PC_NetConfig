@@ -156,10 +156,14 @@ function New-AsanUiButton {
     $button.ForeColor = $fg
     $button.BackColor = $bg
     $button.FlatAppearance.BorderColor = $border
-    $button.Tag = @{ Hint = $Hint; Reason = ''; Action = $Click }
+    $button.Tag = @{ Hint = $Hint; Reason = ''; Action = $Click; Invoking = $false }
     $button.Add_Click({
         param($src)
-        try { & $src.Tag.Action $src } catch { Show-AsanUiError $_ }
+        if ($src.Tag.Invoking -or -not $src.Enabled) { return }
+        $src.Tag.Invoking = $true
+        try { & $src.Tag.Action $src }
+        catch { Show-AsanUiError $_ }
+        finally { $src.Tag.Invoking = $false }
     })
     $button.Add_Paint({
         param($src, $ev)
@@ -430,6 +434,7 @@ function Add-AsanUiHeader {
     $ui.CableWarning.Padding = [Windows.Forms.Padding]::new(12,0,12,0)
     $warning.Controls.Add($stripe,0,0)
     $warning.Controls.Add($ui.CableWarning,1,0)
+    $ui.WarningStripe = $stripe
     $ui.Warning = $warning
     $warning.Visible = $false
     $ui.Root.Controls.Add($warning,0,3)
@@ -534,7 +539,7 @@ function Add-AsanUiRestoreTab {
     $source.SetColumnSpan($summary.Panel,2)
     $body.Controls.Add($source,0,0)
 
-    $target = New-AsanUiCard 2 @(28,32,32,32,32,32,29,25,-100,37) @(103,-100)
+    $target = New-AsanUiCard 2 @(28,31,31,31,31,31,29,24,-100,36) @(103,-100)
     $target.Margin = [Windows.Forms.Padding]::new(0)
     $target.Controls.Add((New-AsanUiStepHeading '2단계' '적용할 설정'),0,0)
     $target.SetColumnSpan($target.GetControlFromPosition(0,0),2)
@@ -563,9 +568,11 @@ function Add-AsanUiRestoreTab {
     foreach ($key in 'Name','Group') {
         $ui.Fields[$key].Add_TextChanged({ Sync-AsanUiAction })
     }
-    $fixed = New-AsanUiLabel "고정 /24  ·  DNS $FixedDnsPrimary / $FixedDnsSecond"
+    $dnsSummary = if ($FixedDnsPrimary -and $FixedDnsSecond) { "$FixedDnsPrimary / $FixedDnsSecond" } else { '미설정 (환경변수·site.local.json)' }
+    $fixed = New-AsanUiLabel "고정 /24  ·  DNS $dnsSummary"
     $fixed.Font = $ui.FontSmall
     $fixed.ForeColor = $ui.Theme.Muted
+    $ui.FixedDnsLabel = $fixed
     $target.Controls.Add($fixed,0,7)
     $target.SetColumnSpan($fixed,2)
     $ui.RestoreNotice = New-AsanUiLabel ''
@@ -635,7 +642,7 @@ function Add-AsanUiDbTab {
     })
     $ui.DbGrid.Add_CellDoubleClick({
         param($src, $ev)
-        if ($ev.RowIndex -lt 0 -or $script:AsanGui.Active -or $script:AsanGui.RestoreJob -or -not $script:AsanGui.Info) { return }
+        if ($ev.RowIndex -lt 0 -or $ev.RowIndex -ge $src.Tag.Count -or $script:AsanGui.Active -or $script:AsanGui.RestoreJob -or -not $script:AsanGui.Info) { return }
         $script:AsanGui.Tabs.SelectedIndex = 1
         $script:AsanGui.Lookup.Text = $src.Tag[$ev.RowIndex].OldID
         Find-AsanUiRestoreMatch
@@ -773,8 +780,10 @@ function New-AsanGuiForm {
             }
         })
         Register-AsanUiDisabledTip $form
-        Sync-AsanUiAction
         $form.ResumeLayout($true)
+        Set-AsanUiControlScale ($form.CurrentAutoScaleDimensions.Height / 96)
+        Update-AsanUiBannerState
+        Sync-AsanUiAction
         return $form
     } catch {
         Close-AsanGui
@@ -789,6 +798,7 @@ function Close-AsanGui {
     $ui.FilterTimer.Dispose()
     $ui.Tooltip.Dispose()
     if ($ui.Active) {
+        try { $ui.Active.PowerShell.Stop() } catch { Write-Verbose $_.Exception.Message }
         $ui.Active.PowerShell.Dispose()
     }
     if ($ui.Worker) { $ui.Worker.Dispose() }

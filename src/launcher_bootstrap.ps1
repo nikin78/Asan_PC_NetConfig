@@ -28,8 +28,19 @@ function Open-AsanStageRoot {
         }
         $sections = [Security.AccessControl.AccessControlSections]'Owner, Access'
         $actual = [IO.Directory]::GetAccessControl($fullPath, $sections)
-        if ($actual.GetSecurityDescriptorSddlForm($sections) -cne $Security.GetSecurityDescriptorSddlForm($sections)) {
-            throw "Unexpected owner or permissions on staging directory: $fullPath"
+        $expectedSddl = $Security.GetSecurityDescriptorSddlForm($sections)
+        $actualSddl = $actual.GetSecurityDescriptorSddlForm($sections)
+        if ($actualSddl -cne $expectedSddl) {
+            $accessSection = [Security.AccessControl.AccessControlSections]'Access'
+            $ownerSection = [Security.AccessControl.AccessControlSections]'Owner'
+            $expectedOwner = $Security.GetSecurityDescriptorSddlForm($ownerSection)
+            $actualOwner = $actual.GetSecurityDescriptorSddlForm($ownerSection)
+            $tokenOwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().Owner.Value
+            $trustedAdminOwner = ($expectedOwner -ceq 'O:BA') -and ($actualOwner -in @('O:BA', 'O:SY', "O:$tokenOwnerSid"))
+            $sameAccess = $actual.GetSecurityDescriptorSddlForm($accessSection) -ceq $Security.GetSecurityDescriptorSddlForm($accessSection)
+            if (-not ($trustedAdminOwner -and $sameAccess)) {
+                throw "Unexpected owner or permissions on staging directory: $fullPath"
+            }
         }
         return [pscustomobject]@{ Path = $fullPath; Handles = $handles }
     } catch {
@@ -235,6 +246,23 @@ function Invoke-AsanSession {
     $code
 }
 
+function Get-AsanStageRootList {
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $list = [Collections.Generic.List[string]]::new()
+    $rawCandidates = @(
+        'C:\Users\Public\AsanNetCfg\sessions'
+        $(if ($env:PUBLIC) { Join-Path $env:PUBLIC 'AsanNetCfg\sessions' })
+        $(if ([Environment]::GetFolderPath('CommonApplicationData')) { Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'AsanNetCfg\sessions' })
+        $(if ([Environment]::GetFolderPath('Windows')) { Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp\AsanNetCfg\sessions' })
+    )
+    foreach ($item in $rawCandidates) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        $normalized = [IO.Path]::GetFullPath($item).TrimEnd('\')
+        if ($seen.Add($normalized)) { $list.Add($normalized) }
+    }
+    return $list.ToArray()
+}
+
 function Invoke-AsanLauncher {
     $originalPath = $env:ASAN_LAUNCH_SOURCE
     $cli = $env:ASAN_LAUNCH_CLI -ceq '--cli'
@@ -280,7 +308,7 @@ function Invoke-AsanLauncher {
     }
     Initialize-AsanStorageProbe -CompilerDirectory $windowsTemp
 
-    $roots = @('C:\Users\Public\AsanNetCfg\sessions')
+    $roots = Get-AsanStageRootList
     $security = [Security.AccessControl.DirectorySecurity]::new()
     $security.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
     $rc = Invoke-AsanSession -OriginalPath $originalPath -Roots $roots -Security $security -Cli:$cli

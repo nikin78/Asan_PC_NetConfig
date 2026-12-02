@@ -76,7 +76,7 @@ function Get-AsanDotNetIPv4 {
                     [pscustomobject]@{
                         IPAddress = $_.Address.ToString()
                         AddressState = $_.DuplicateAddressDetectionState
-                        SubnetMask = $_.IPv4Mask.ToString()
+                        SubnetMask = if ($_.IPv4Mask) { $_.IPv4Mask.ToString() } else { '' }
                     }
                 })
                 Gateway = @($properties.GatewayAddresses.Address | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.ToString() })[0]
@@ -177,9 +177,9 @@ function Get-WifiConnectionInfo {
                 $block.BSSID = $matches[1].Trim()
             }
         }
-        $selected = @($blocks | Where-Object { $targetGuid -and $_.Guid -eq $targetGuid })[0]
+        $selected = @($blocks | Where-Object { $targetGuid -and $_.Guid -ieq $targetGuid })[0]
         if (-not $selected) {
-            $selected = @($blocks | Where-Object { -not $_.Guid -and $Nic.Name -and $_.Name -eq $Nic.Name })[0]
+            $selected = @($blocks | Where-Object { -not $_.Guid -and $Nic.Name -and $_.Name -ieq $Nic.Name })[0]
         }
         if ($selected) {
             $result.SSID = [string]$selected.SSID
@@ -259,11 +259,20 @@ function Initialize-AsanWifiAdapter {
 
 function Connect-AsanWifiProfile {
     param([string]$AdapterName)
+    if (@(Get-AsanMissingSiteSetting -Feature 'Wifi').Count -gt 0) {
+        Write-Warning '무선 연결에 필요한 ASAN_WIFI_SSID 설정이 없습니다.'
+        return
+    }
     [void](Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments "wlan connect name=`"$TargetWifiSSID`" ssid=`"$TargetWifiSSID`" interface=`"$AdapterName`"")
 }
 
 function Invoke-AsanWifiPreparation {
     param($WifiNic)
+
+    if (@(Get-AsanMissingSiteSetting -Feature 'Wifi').Count -gt 0) {
+        Write-Warning '무선망 연결을 진행하려면 ASAN_WIFI_SSID 환경변수 또는 site.local.json 설정이 필요합니다.'
+        return $false
+    }
 
     Clear-Host
     Write-Host '==========================================================================' -ForegroundColor Cyan
@@ -318,7 +327,7 @@ function Invoke-AsanWifiPreparation {
     $nicName = if ($WifiNic) { [string]$WifiNic.Name } else { 'Wi-Fi' }
 
     $profRes = Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments 'wlan show profiles'
-    if ($profRes.RawText -match '(?m):\s*ASAN\s*$') {
+    if ($TargetWifiSSID -and $profRes.RawText -imatch ('(?m):\s*' + [regex]::Escape($TargetWifiSSID) + '\s*$')) {
         Connect-AsanWifiProfile -AdapterName $nicName
     }
     try { Start-Process 'ms-availablenetworks:' -ErrorAction SilentlyContinue } catch { Write-Verbose $_.Exception.Message }
@@ -351,7 +360,7 @@ function Invoke-AsanWifiPreparation {
         }
 
         Write-Host '   [Enter] 로그인 완료 -> 지정 SSID 연결 상태 다시 확인' -ForegroundColor Green
-        Write-Host '   [W]     Wi-Fi 목록 창 다시 열기 (ASAN 선택 및 로그인)' -ForegroundColor Cyan
+        Write-Host "   [W]     Wi-Fi 목록 창 다시 열기 ($TargetWifiSSID 선택 및 로그인)" -ForegroundColor Cyan
         Write-Host '   [A]     지정 SSID 프로파일 재접속 명령 다시 보내기' -ForegroundColor Yellow
         Write-Host '   [S]     자동설정.exe 다시 실행' -ForegroundColor Magenta
         Write-Host '   [Q]     무선 연결 취소하고 복원 중단' -ForegroundColor Red
@@ -497,7 +506,7 @@ function Get-CurrentSystemNetInfo {
         }
         if ($ipIf) {
             $isDhcp = ([string]$ipIf.Dhcp -ieq 'Enabled')
-        } elseif ($null -ne $dotNetIp.IsDhcp) {
+        } elseif ($dotNetIp -and $null -ne $dotNetIp.IsDhcp) {
             $isDhcp = $dotNetIp.IsDhcp
         }
 
@@ -512,7 +521,7 @@ function Get-CurrentSystemNetInfo {
 
         if ($netCfg -and $netCfg.IPv4DefaultGateway) {
             $gw = [string](@($netCfg.IPv4DefaultGateway)[0].NextHop)
-        } elseif ($dotNetIp.Gateway) {
+        } elseif ($dotNetIp -and $dotNetIp.Gateway) {
             $gw = $dotNetIp.Gateway
         }
 
