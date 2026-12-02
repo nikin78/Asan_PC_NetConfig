@@ -9,11 +9,11 @@
 ## 2. 토큰 절약 — 대용량/생성 파일 전체 읽기 금지
 - 아래 파일의 전체 본문은 절대 읽지 않는다:
   - `data/Asan_AssetDB.csv` (스키마 확인 시 헤더만 조회)
-  - `reference/Asan_PC_NetConfig_v5.1.txt` (구버전 레거시)
-  - `dist/Asan_PC_NetConfig*.bat` (빌드 결과물, 예: `dist/Asan_PC_NetConfig_v0.9.2.bat`)
+  - `reference/*` (보관 자료)
+  - `dist/*.bat` (빌드 결과물)
 
 ## 3. 절대 준수 기술·보안·도메인 제약
-- **Zero USB Write & 흔적 제거:** USB·공유폴더(원본 경로)에 1바이트도 쓰지 않는다. 스테이징은 로컬 `C:\Users\Public\AsanNetCfg`(1차 실패 시 `ProgramData\AsanNetCfg` 등 검증된 고정 로컬 디스크 폴백)만 사용하고 정상 종료 시 세션 폴더를 완전 삭제한다. 내장 DB는 디스크에 풀지 않고 RAM(`MemoryStream` + `GZipStream`)에서만 해제한다.
+- **Zero USB Write & 흔적 제거:** USB·공유폴더(원본 경로)에 1바이트도 쓰지 않는다. 스테이징은 로컬 `C:\Users\Public\AsanNetCfg` 아래 `sessions`와 `sessions-fallback`을 사용하고 정상 종료 시 실행 세션을 삭제한다. 내장 DB는 RAM(`MemoryStream` + `GZipStream`)에서만 해제한다.
 - **배치 헤더(`src/launcher.bat`):** Pure ASCII, CRLF, 캐럿(`^`)·파이프(`|`) 금지, `rem` 내 `.csv`/`&` 금지, 마커 분할 결합(`'##__POWERSHELL_'+'PAYLOAD__'`, `'##__EMBEDDED_'+'ASSET_DB__'`). 최종 배포 `.bat`은 **UTF-8(No BOM) + CRLF**.
 - **PowerShell 5.1 / C# 5.0 엄격 호환:**
   - `New-Object Type($arg)` 금지(반드시 `-ArgumentList`), `Import-Csv -LiteralPath` 금지, PS 7+ 문법(`?:`, `??`, `&&`, `||`, `-AsByteStream`) 금지.
@@ -28,4 +28,5 @@
 - **NetClient6 규칙:** UIA 금지(실기 0건), `n6cfg.db` 변조·직접 주입 금지. `NC6_LiveProbe_Guide.md`의 검증된 Win32 `Nc6Win32Probe` 패턴(`EnumChildWindows` + `GetClassName` + `GetDlgCtrlID` + `WM_GETTEXT` + **`ClassName == "Edit"` 필터**)을 이식해 `1070`(관리번호), `1085`(사용부서), `1087`(설치장소), `1089`(세부위치), `1050`(사번), `1051`(사용자명), `1053`(부서명), `1055/1057/1059/1061/1063`을 읽는다.
 
 ## 4. 완료 검증 기준
-- 모든 수정 후 `scripts/build.ps1` 및 `scripts/build.ps1 -EmbedDb` 통과, `scripts/test.ps1`(Phase 3 신설 후) 100% PASS를 확인한다.
+- `VERSION`은 `v0.x` 배포 파일명의 기준이며 저장소 링크는 `nikin78/asan_pc_netconfig`를 사용한다.
+- 수정 후 기본·내장 빌드, `scripts/test.ps1`(WinForms 포함), PSScriptAnalyzer 오류·경고 0건을 확인한다.

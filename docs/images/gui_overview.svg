@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="610" viewBox="0 0 1040 610" role="img" aria-labelledby="title desc">
+  <title id="title">Asan PC NetConfig 백업 화면 예시</title>
+  <desc id="desc">샘플 PC의 네트워크와 NetClient6 설정, 자산 DB 매칭, JSON 백업 버튼을 표시한 WinForms 화면.</desc>
+  <style>
+    text { font-family: 'Malgun Gothic', 'Noto Sans KR', sans-serif; fill: #142223; font-size: 15px; }
+    .small { font-size: 13px; }
+    .bold { font-weight: 700; }
+    .title { font-size: 21px; font-weight: 700; fill: #fff; }
+    .white { fill: #fff; }
+    .muted { fill: #506365; }
+    .teal { fill: #005658; }
+    .rule { stroke: #d3dfdf; }
+  </style>
+  <rect x="1" y="1" width="1038" height="608" rx="12" fill="#e7eeee" stroke="#c6d4d3" stroke-width="2"/>
+  <path d="M13 2h1014a11 11 0 0 1 11 11v61H2V13A11 11 0 0 1 13 2Z" fill="#005658"/>
+  <text x="24" y="34" class="title">Asan PC NetConfig</text>
+  <text x="24" y="57" class="small white">네트워크 · 자산 설정 백업 및 복원</text>
+  <rect x="887" y="21" width="130" height="33" rx="5" fill="#107072" stroke="#5faaa9"/>
+  <text x="952" y="43" text-anchor="middle" class="small white bold">새로고침 F5</text>
+  <rect x="2" y="74" width="1036" height="3" fill="#f68b1f"/>
+  <rect x="16" y="90" width="1008" height="54" rx="5" fill="#fff" stroke="#c6d4d3"/>
+  <text x="32" y="122" class="bold">C249800H3 · EXAMPLE-WG</text>
+  <rect x="302" y="103" width="119" height="28" rx="5" fill="#d9eee9"/>
+  <text x="361" y="122" text-anchor="middle" class="small teal bold">H3 · 재활용</text>
+  <text x="452" y="122" class="small muted">Ethernet · 연결됨</text>
+  <text x="650" y="122" class="small muted">192.0.2.42 / 24</text>
+  <text x="1005" y="122" text-anchor="end" class="small teal">내장 DB 연결됨</text>
+  <path fill="#d9e7e6" d="M16 158h600v39H16z"/>
+  <path fill="#fff" d="M16 158h150v39H16z"/>
+  <path fill="#006769" d="M16 158h4v39h-4z"/>
+  <text x="91" y="183" text-anchor="middle" class="teal bold">백업</text>
+  <text x="241" y="183" text-anchor="middle">복원</text>
+  <text x="391" y="183" text-anchor="middle">자산 DB</text>
+  <text x="541" y="183" text-anchor="middle">도구</text>
+  <rect x="16" y="197" width="1008" height="352" fill="#fff" stroke="#c6d4d3"/>
+  <text x="36" y="230" class="bold">현재 PC와 NetClient6 설정</text>
+  <rect x="36" y="248" width="562" height="277" rx="4" fill="#fff" stroke="#c6d4d3"/>
+  <path fill="#0b4f51" d="M36 248h562v37H36z"/>
+  <text x="51" y="272" class="small white bold">항목</text>
+  <text x="255" y="272" class="small white bold">현재 값</text>
+  <path fill="#f4f8f8" d="M37 325h560v40H37zm0 80h560v40H37zm0 80h560v39H37z"/>
+  <path class="rule" d="M36 325h562m-562 40h562m-562 40h562m-562 40h562m-562 40h562M240 285v240"/>
+  <text x="51" y="311">컴퓨터 이름</text><text x="255" y="311">C249800H3</text>
+  <text x="51" y="351">작업그룹</text><text x="255" y="351">EXAMPLE-WG</text>
+  <text x="51" y="391">IPv4</text><text x="255" y="391">192.0.2.42</text>
+  <text x="51" y="431">게이트웨이</text><text x="255" y="431">192.0.2.1</text>
+  <text x="51" y="471">서브넷</text><text x="255" y="471">255.255.255.0</text>
+  <text x="51" y="511">관리번호 1070</text><text x="255" y="511">C249800H3</text>
+  <text x="624" y="230" class="bold">자산 DB 매칭</text>
+  <rect x="624" y="248" width="380" height="145" rx="4" fill="#edf3f3"/>
+  <text x="640" y="278" class="small muted">구 관리번호</text><text x="801" y="278" class="bold">C249800H3</text>
+  <text x="640" y="307" class="small muted">신규 관리번호</text><text x="801" y="307" class="bold">C269803D8</text>
+  <text x="640" y="336" class="small muted">설치장소</text><text x="801" y="336">예시 본관</text>
+  <text x="640" y="365" class="small muted">구분</text><text x="801" y="365">교체 · 주간</text>
+  <text x="624" y="426" class="bold">백업 저장 위치</text>
+  <rect x="624" y="438" width="380" height="35" rx="4" fill="#fff" stroke="#c6d4d3"/>
+  <text x="640" y="460">바탕화면</text>
+  <path d="m979 452 6 6 6-6" fill="none" stroke="#506365" stroke-width="2"/>
+  <rect x="624" y="486" width="380" height="39" rx="5" fill="#006769"/>
+  <text x="814" y="511" text-anchor="middle" class="white bold">JSON 백업 저장</text>
+  <text x="24" y="581" class="small muted">PC 상태를 확인했습니다.</text>
+  <text x="1016" y="581" text-anchor="end" class="small muted">합성 샘플</text>
+</svg>
