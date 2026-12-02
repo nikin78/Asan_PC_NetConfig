@@ -1,13 +1,14 @@
 ﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification='Local mocks isolate the development PC from native and system mutations.')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanUiRefresh|AsanConsole|AsanWinFormsHost|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty|AsanAdapterEnabled)|Remove-Net(IPAddress|Route)|New-(AsanGuiForm|AsanGuiWorker|NetIPAddress|Object|Nc6FixtureProcess))$')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanUiWorker|AsanConsole|AsanWinFormsHost|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty|AsanAdapterEnabled)|Remove-Net(IPAddress|Route)|New-(AsanGuiForm|NetIPAddress|Object|Nc6FixtureProcess))$')]
 param([string]$EmbeddedBatPath = '')
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $EmbeddedBatPath) {
     $EmbeddedBatPath = Join-Path $root 'dist\Asan_PC_NetConfig.test-embedded.bat'
-    & (Join-Path $PSScriptRoot 'build.ps1') -EmbedDb -AssetDbPath (Join-Path $root 'data\Asan_AssetDB.sample.csv') -OutputPath $EmbeddedBatPath
+    & (Join-Path $PSScriptRoot 'build.ps1') -EmbedDb -AssetDbPath (Join-Path $root 'data\Asan_AssetDB.sample.csv') `
+        -SiteConfigPath (Join-Path $root 'config\site.sample.json') -OutputPath $EmbeddedBatPath
 }
 $EmbeddedBatPath = [IO.Path]::GetFullPath($EmbeddedBatPath)
 $script:passed = 0
@@ -54,7 +55,6 @@ Assert-Equal (Test-AsanAssetName 'C149802H3').Category 'DISPOSAL' 'C14 H3'
 $versionBytes = [IO.File]::ReadAllBytes((Join-Path $root 'VERSION'))
 $version = [Text.Encoding]::ASCII.GetString($versionBytes)
 Assert-Equal ($version -cmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\r?\n)?\z') $true 'VERSION is ASCII SemVer'
-Assert-Equal $version.Trim() '0.9.2' 'VERSION matches the release version'
 Assert-Equal $AppVersion ('v' + $version.Trim()) 'AppVersion matches VERSION'
 $readme = [IO.File]::ReadAllText((Join-Path $root 'README.md'), [Text.Encoding]::UTF8)
 Assert-Equal ($readme.Contains("**현재 버전 $AppVersion**")) $true 'README matches VERSION'
@@ -287,12 +287,13 @@ Test-AsanLauncherSession
             $script:entryCalls.Add('GUI')
             if ($script:simulateGuiFailure -eq 'Startup') { throw 'Simulated startup failure.' }
         }
-        function New-AsanGuiWorker {
+        function Start-AsanUiWorker {
             param($Definitions)
             if ('Start-AsanConsole' -notin $Definitions.Name) { throw 'GUI definitions missing from the payload AST.' }
+            $script:entryCalls.Add('WORKER')
         }
         function New-AsanGuiForm {
-            $script:AsanGui = @{ Worker = $null; RebootRequested = $false }
+            $script:AsanGui = @{ Worker = $null; RebootRequested = $false; WorkerDefinitions = $null }
             $form = [pscustomobject]@{ Shown = $null }
             $form | Add-Member -MemberType ScriptMethod -Name Add_Shown -Value { $this.Shown = $args[0] }
             $form | Add-Member -MemberType ScriptMethod -Name ShowDialog -Value {
@@ -301,7 +302,6 @@ Test-AsanLauncherSession
             }
             $form
         }
-        function Start-AsanUiRefresh { $script:entryCalls.Add('REFRESH') }
         function Close-AsanGui { $script:AsanGui = $null }
         function Hide-AsanGuiConsole { $script:entryCalls.Add('HIDE'); [IntPtr]42 }
         function Show-AsanGuiConsole { if ($args[0] -eq [IntPtr]42) { $script:entryCalls.Add('SHOW') } }
@@ -320,10 +320,10 @@ Test-AsanLauncherSession
     $entryPoint = [scriptblock]::Create(@($stubs.ToString(), $guiHost.Extent.Text, $entryBody) -join [Environment]::NewLine)
     $script:simulateGuiFailure = ''
     Assert-Equal (& $entryPoint) 0 'Normal GUI exit succeeds'
-    Assert-Equal ($script:entryCalls -join ',') 'GUI,HIDE,REFRESH,SHOW' 'GUI hides its console when shown and restores it on exit'
+    Assert-Equal ($script:entryCalls -join ',') 'GUI,WORKER' 'GUI starts its worker on Shown with the console untouched'
     $script:entryCalls.Clear()
     Assert-Equal (& $entryPoint --cli) 0 'CLI exit succeeds'
-    Assert-Equal ($script:entryCalls -join ',') 'CLI' 'CLI skips GUI initialization and console hiding'
+    Assert-Equal ($script:entryCalls -join ',') 'CLI' 'CLI skips GUI initialization'
     $script:entryCalls.Clear()
     $script:simulateGuiFailure = 'Startup'
     Assert-Equal (& $entryPoint) 1 'GUI startup failure exits with an error'
@@ -331,7 +331,10 @@ Test-AsanLauncherSession
     $script:entryCalls.Clear()
     $script:simulateGuiFailure = 'AfterShown'
     Assert-Equal (& $entryPoint) 1 'GUI failure after Shown exits with an error'
-    Assert-Equal ($script:entryCalls -join ',') 'GUI,HIDE,REFRESH,ERROR,SHOW' 'Fatal GUI failure reports the error and restores its console'
+    Assert-Equal ($script:entryCalls -join ',') 'GUI,WORKER,ERROR' 'Fatal GUI failure is reported with the console still visible'
+    $bootstrap = [IO.File]::ReadAllText((Join-Path $root 'src\launcher_bootstrap.ps1'))
+    $forms = [IO.File]::ReadAllText((Join-Path $root 'src\60_gui_winforms.ps1'))
+    Assert-Equal (($bootstrap + $forms) -match 'WindowStyle\s*=\s*''Hidden''|GetConsoleWindow|ShowWindow') $false 'Elevated launcher and WinForms leave the console visible'
 }
 
 Initialize-Nc6Win32Probe
@@ -434,6 +437,33 @@ try {
 Assert-Equal (Get-PreferredOldAssetName 'DESKTOP-TEST' 'C249800H3_') 'C249800H3' 'NetClient6 supplies a nonstandard computer name'
 Assert-Equal (Get-PreferredOldAssetName 'C149811HD' 'C249800H3') 'C149811HD' 'Standard computer name takes precedence'
 Assert-Equal (Import-EmbeddedAssetDB $EmbeddedBatPath) $true 'Embedded database loaded in memory'
+
+& {
+    $header = 'OldID,NewID,ReissuedFlag,WorkType,Shift,Dept,Location,DB_IP'
+    $rows = @'
+C249800H3_,c269803d8_,,교체,주간,외래,본관,192.0.2.42
+C149811HD,C269808D8,y,교체,야간,"외래, 진료","야간 위치, ""2층""
+동쪽",192.0.2.42
+C249800H3,,Y,,,다른부서,다른위치,198.51.100.1
+C259812H2,#REF!,y,업그레이드,주간,#N/A,#REFerral,192.0.2.999
+___,,,,,,,
+'@
+    $parse = {
+        param([string]$CsvHeader)
+        $encoding = [Text.Encoding]::UTF8
+        $stream = [IO.MemoryStream]::new($encoding.GetBytes("$CsvHeader`r`n$rows"))
+        try { Read-AssetCsvStream -Stream $stream -Encoding $encoding } finally { $stream.Dispose() }
+    }
+    $fast = & $parse $header
+    $reference = & $parse "$header,Ignored"
+    Assert-Equal $fast.Count 3 'Canonical CSV skips blank asset IDs and merges duplicates'
+    foreach ($id in $reference.Keys) {
+        Assert-Equal ($fast[$id] | ConvertTo-Json -Compress) ($reference[$id] | ConvertTo-Json -Compress) "Canonical and general CSV processing agree for $id"
+    }
+    Assert-Equal $fast['C149811HD'].Location ('야간 위치, "2층"{0}동쪽' -f [Environment]::NewLine) 'Quoted newlines, commas, and doubled quotes survive the canonical path'
+    Assert-Equal $fast['C259812H2'].Dept '' 'Canonical CSV clears formula error cells'
+    Assert-Equal $fast['C259812H2'].Location '#REFerral' 'Canonical CSV keeps ordinary text starting with #'
+}
 Assert-Equal $script:AssetByOldId.Count 3 'Embedded record count'
 Assert-Equal @($script:AssetByOldId.Values | Where-Object NewID).Count 2 'Embedded replacement count'
 $duplicates = @($script:AssetByIp.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 })
@@ -842,7 +872,7 @@ Assert-Equal ($guiTasks.Count -gt 0) $true "All $($guiTasks.Count) GUI runspace 
         & {
             $OriginalSelfPath = 'C:\Shadowed\WrongPath.bat'
             Assert-Equal ($OriginalSelfPath.Length -gt 0) $true 'Shadow variable initialized'
-            $env:ASAN_ORIGINAL_SELF_PATH = Join-Path $launchDir 'Asan_PC_NetConfig_v0.9.2.bat'
+            $env:ASAN_ORIGINAL_SELF_PATH = Join-Path $launchDir "Asan_PC_NetConfig_$AppVersion.bat"
             $cfgCode = [IO.File]::ReadAllText((Join-Path $root 'src\00_config.ps1'), [Text.Encoding]::UTF8)
             . ([scriptblock]::Create($cfgCode))
             Assert-Equal $script:OriginalLaunchDir $launchDir 'OriginalLaunchDir uses $script:OriginalSelfPath without scope shadowing'
@@ -894,6 +924,11 @@ Assert-Equal ($guiTasks.Count -gt 0) $true "All $($guiTasks.Count) GUI runspace 
         Assert-Equal (& $zeroEntry) 0 'Non-embedded GUI entry succeeds without site env vars'
         Assert-Equal (& $zeroEntry --cli) 0 'Non-embedded CLI entry succeeds without site env vars'
         Assert-Equal ($entryCallsZero -join ',') 'GUI_OK,CLI_OK' 'Zero-config startup enters GUI and CLI without fatal error'
+        $entryCallsZero.Clear()
+        Initialize-AsanSiteConfig -LaunchDir '' -EmbeddedPayload $injectedPayload
+        Assert-Equal (& $zeroEntry) 0 'Embedded GUI entry succeeds without site env vars'
+        Assert-Equal ($entryCallsZero -join ',') 'GUI_OK' 'Embedded defaults allow normal GUI dispatch'
+        Initialize-AsanSiteConfig -LaunchDir '' -EmbeddedPayload ''
 
         $dummyNic = [pscustomobject]@{ ifIndex = 9; Name = 'Test LAN'; Status = 'Up' }
         Assert-Equal ((Set-AsanStaticIPv4 -Nic $dummyNic -TargetIp '192.0.2.50' -TargetGw '192.0.2.1' -Detailed 3>$null).Status) 'Failed' 'Set-AsanStaticIPv4 safely rejects apply when DNS settings are missing'
@@ -957,6 +992,11 @@ Assert-Equal ($guiTasks.Count -gt 0) $true "All $($guiTasks.Count) GUI runspace 
         $legacyUnversionedBat = Join-Path $verFixture 'dist\Asan_PC_NetConfig.bat'
         Assert-Equal ([IO.File]::Exists($expectedDefaultBat)) $true 'build.ps1 defaults to Asan_PC_NetConfig_v{VERSION}.bat'
         Assert-Equal ([IO.File]::Exists($legacyUnversionedBat)) $false 'build.ps1 no longer writes unversioned default filename'
+        $cfgDir = Join-Path $verFixture 'config'
+        [void][IO.Directory]::CreateDirectory($cfgDir)
+        [IO.File]::Copy((Join-Path $root 'config\site.sample.json'), (Join-Path $cfgDir 'site.local.json'))
+        & (Join-Path $PSScriptRoot 'build.ps1') -ProjectRoot $verFixture -SiteConfig
+        Assert-Equal ([IO.File]::Exists($expectedDefaultBat)) $true 'Bare -SiteConfig uses the local configuration and versioned filename'
 
         $allDefs = [Collections.Generic.List[object]]::new()
         foreach ($modName in '00_config','01_storage','10_db_engine','20_netclient6','30_network_wifi','40_ipv4_activation','50_workflows','61_gui_actions') {
@@ -966,6 +1006,7 @@ Assert-Equal ($guiTasks.Count -gt 0) $true "All $($guiTasks.Count) GUI runspace 
             }
         }
         . ([scriptblock]::Create(($allDefs | Where-Object Name -eq 'New-AsanGuiWorker').Extent.Text))
+        . ([scriptblock]::Create(($allDefs | Where-Object Name -eq 'Test-AsanGuiWorkerCommand').Extent.Text))
         $worker = New-AsanGuiWorker $allDefs.ToArray()
         try {
             $ps = [powershell]::Create()
@@ -974,6 +1015,7 @@ Assert-Equal ($guiTasks.Count -gt 0) $true "All $($guiTasks.Count) GUI runspace 
                 [void]$ps.AddScript('$AppVersion')
                 $workerVer = @($ps.Invoke())[0]
                 Assert-Equal $workerVer $AppVersion 'GUI worker runspace receives AppVersion for [U] versioned batch export'
+                Assert-Equal (Test-AsanGuiWorkerCommand $worker) $true 'CreateDefault2 exposes the required worker cmdlets'
             } finally { $ps.Dispose() }
         } finally { $worker.Dispose() }
     } finally {
@@ -1000,6 +1042,7 @@ Assert-Equal ($guiTasks.Count -gt 0) $true "All $($guiTasks.Count) GUI runspace 
         $defaultRoots = @(Get-AsanStageRootList)
         Assert-Equal ($defaultRoots.Count -ge 2) $true 'Default launcher staging provides at least one secondary local fallback root'
         Assert-Equal ($defaultRoots[0] -ieq 'C:\Users\Public\AsanNetCfg\sessions') $true 'Primary staging root remains C:\Users\Public\AsanNetCfg\sessions'
+        Assert-Equal $defaultRoots[1] 'C:\Users\Public\AsanNetCfg\sessions-fallback' 'Secondary staging root stays within the protected local tree'
 
         [void][IO.Directory]::CreateDirectory($stageFixture)
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value

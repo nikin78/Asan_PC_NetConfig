@@ -181,6 +181,7 @@ function Invoke-AsanSession {
         [IO.File]::Copy($OriginalPath, $stagedBatch)
         [IO.File]::SetAttributes($stagedBatch, [IO.FileAttributes]::Normal)
         $phase = 'extract PowerShell payload'
+        Write-Host '[INFO] Preparing the PowerShell application.'
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             try { Write-AsanPayloadFile -Source $stagedBatch -Destination $payload; break }
             catch [IO.IOException], [UnauthorizedAccessException] {
@@ -197,11 +198,6 @@ function Invoke-AsanSession {
                 Start-Sleep -Milliseconds 250
             }
         }
-        $phase = 'parse staged PowerShell payload'
-        $tokens = $parseErrors = $null
-        [void][Management.Automation.Language.Parser]::ParseFile($payload, [ref]$tokens, [ref]$parseErrors)
-        if ($parseErrors) { throw ($parseErrors -join [Environment]::NewLine) }
-
         $phase = 'run staged PowerShell payload'
         # Inherit the console and streams. The supervisor holds the session until
         # the application process (and its loaded compiler DLLs) has exited.
@@ -247,20 +243,8 @@ function Invoke-AsanSession {
 }
 
 function Get-AsanStageRootList {
-    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $list = [Collections.Generic.List[string]]::new()
-    $rawCandidates = @(
-        'C:\Users\Public\AsanNetCfg\sessions'
-        $(if ($env:PUBLIC) { Join-Path $env:PUBLIC 'AsanNetCfg\sessions' })
-        $(if ([Environment]::GetFolderPath('CommonApplicationData')) { Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'AsanNetCfg\sessions' })
-        $(if ([Environment]::GetFolderPath('Windows')) { Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp\AsanNetCfg\sessions' })
-    )
-    foreach ($item in $rawCandidates) {
-        if ([string]::IsNullOrWhiteSpace($item)) { continue }
-        $normalized = [IO.Path]::GetFullPath($item).TrimEnd('\')
-        if ($seen.Add($normalized)) { $list.Add($normalized) }
-    }
-    return $list.ToArray()
+    'C:\Users\Public\AsanNetCfg\sessions'
+    'C:\Users\Public\AsanNetCfg\sessions-fallback'
 }
 
 function Invoke-AsanLauncher {
@@ -288,7 +272,6 @@ function Invoke-AsanLauncher {
             }
             # The original batch hands off to the elevated supervisor, which
             # owns the new console, waits for the application and cleans up.
-            if (-not $cli) { $elevation.WindowStyle = 'Hidden' }
             Start-Process @elevation
         } catch { throw "UAC elevation failed or was cancelled: $($_.Exception.Message)" }
         return 0

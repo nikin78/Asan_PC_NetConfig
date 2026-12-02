@@ -6,25 +6,18 @@ param()
 # ============================================================================
 $script:AssetByOldId = @{}
 $script:AssetByIp    = @{}
+$script:AssetRecords = @()
 $script:DbStatusText = '미연결 (수동 입력 모드)'
 $script:DbSourceKind = 'NONE'
 
 function ConvertTo-AssetCellText {
     param([string]$Value)
     $text = $Value.Trim()
-    if ($text -match '^#(?:N\s*[/\\]?\s*A|REF|VALUE|NAME|DIV/0|NUM|NULL|ERROR|SPILL|CALC)(?:[!?.]|\s)*$') { return '' }
+    if ($text -match $script:AssetCellErrorPattern) { return '' }
     return $text
 }
 
-function Add-AssetIpRecord {
-    param($Record)
-    $ip = $Record.DB_IP
-    if (-not $ip) { return }
-    if (-not $script:AssetByIp.ContainsKey($ip)) {
-        $script:AssetByIp[$ip] = New-Object System.Collections.Generic.List[object]
-    }
-    $script:AssetByIp[$ip].Add($Record)
-}
+$script:AssetCellErrorPattern = '^#(?:N\s*[/\\]?\s*A|REF|VALUE|NAME|DIV/0|NUM|NULL|ERROR|SPILL|CALC)(?:[!?.]|\s)*$'
 
 function New-AssetDbRecord {
     param([string]$OldId, [string]$NewId, [bool]$Reissued, [string]$WorkType, [string]$Shift,
@@ -66,14 +59,23 @@ function Merge-AssetDbRecord {
 
 function Set-AsanAssetDbIndex {
     param([hashtable]$Records)
+    $ordered = @($Records.Values | Sort-Object OldID)
+    $byIp = @{}
+    foreach ($record in $ordered) {
+        $ip = $record.DB_IP
+        if (-not $ip) { continue }
+        if (-not $byIp.ContainsKey($ip)) { $byIp[$ip] = [Collections.Generic.List[object]]::new() }
+        $byIp[$ip].Add($record)
+    }
     $script:AssetByOldId = $Records
-    $script:AssetByIp = @{}
-    foreach ($record in ($Records.Values | Sort-Object OldID)) { Add-AssetIpRecord -Record $record }
+    $script:AssetByIp = $byIp
+    $script:AssetRecords = $ordered
 }
 
 function Read-CleanAssetCsv {
     param([Microsoft.VisualBasic.FileIO.TextFieldParser]$Parser, [string[]]$Header)
 
+    $canonical = $Header.Count -eq 8 -and ($Header -join ',') -ieq 'OldID,NewID,ReissuedFlag,WorkType,Shift,Dept,Location,DB_IP'
     $columns = @{}
     for ($i = 0; $i -lt $Header.Count; $i++) {
         $field = $Header[$i].Trim()
@@ -82,12 +84,25 @@ function Read-CleanAssetCsv {
     }
     if (-not $columns.ContainsKey('OldID')) { throw 'Asan_AssetDB CSV 헤더에 OldID 열이 없습니다.' }
     $records = @{}
+    # TextFieldParser handles quoting and multiline records before the positional fast path.
     while (-not $Parser.EndOfData) {
-        $values = Get-AssetRowValueMap -Columns $columns -Cells $Parser.ReadFields()
-        if (-not $values.OldID -or -not $values.OldID.TrimEnd('_')) { continue }
-        $record = New-AssetDbRecord -OldId $values.OldID -NewId $values.NewID -Reissued ($values.ReissuedFlag -ieq 'Y') `
-            -WorkType $values.WorkType -Shift $values.Shift -Dept $values.Dept -Location $values.Location -IpAddress $values.DB_IP
-        Merge-AssetDbRecord -Records $records -Record $record
+        $cells = $Parser.ReadFields()
+        if ($canonical -and $cells.Count -eq 8) {
+            for ($i = 0; $i -lt 8; $i++) {
+                $cells[$i] = $cells[$i].Trim()
+                if ($cells[$i].StartsWith('#') -and $cells[$i] -match $script:AssetCellErrorPattern) { $cells[$i] = '' }
+            }
+            $old, $new, $reissued, $work, $shift, $dept, $location, $ip = $cells
+        } else {
+            $values = Get-AssetRowValueMap -Columns $columns -Cells $cells
+            $old, $new, $reissued, $work = $values.OldID, $values.NewID, $values.ReissuedFlag, $values.WorkType
+            $shift, $dept, $location, $ip = $values.Shift, $values.Dept, $values.Location, $values.DB_IP
+        }
+        if (-not $old -or -not $old.TrimEnd('_')) { continue }
+        $record = New-AssetDbRecord -OldId $old -NewId $new -Reissued ($reissued -ieq 'Y') `
+            -WorkType $work -Shift $shift -Dept $dept -Location $location -IpAddress $ip
+        if ($records.ContainsKey($record.OldID)) { Merge-AssetDbRecord -Records $records -Record $record }
+        else { $records[$record.OldID] = $record }
     }
     return $records
 }
@@ -149,8 +164,7 @@ function Import-EmbeddedAssetDB {
 }
 
 function Import-AsanAssetDB {
-    $script:AssetByOldId = @{}
-    $script:AssetByIp    = @{}
+    Set-AsanAssetDbIndex @{}
     $script:DbSourceKind = 'NONE'
     $script:DbStatusText = '미연결 (수동 입력 모드)'
 
@@ -181,8 +195,7 @@ function Import-AsanAssetDB {
             $script:DbStatusText = "외부 DB 연결됨 (총 $($script:AssetByOldId.Count)대 / 교체매칭 ${mappedCnt}건)"
             return
         } catch {
-            $script:AssetByOldId.Clear()
-            $script:AssetByIp.Clear()
+            Set-AsanAssetDbIndex @{}
             $script:DbStatusText = "외부 DB 로드 오류: $($_.Exception.Message)"
             Write-Warning $script:DbStatusText
         }
@@ -197,8 +210,7 @@ function Import-AsanAssetDB {
             return
         }
     } catch {
-        $script:AssetByOldId.Clear()
-        $script:AssetByIp.Clear()
+        Set-AsanAssetDbIndex @{}
         $script:DbStatusText = "내장 DB 로드 오류: $($_.Exception.Message)"
         Write-Warning $script:DbStatusText
     }
@@ -217,8 +229,7 @@ function Import-AsanAssetDB {
             $script:DbSourceKind = 'RAW_CSV'
             $script:DbStatusText = "원본 CSV 직접 로드 (총 $($script:AssetByOldId.Count)대 / 교체매칭 ${mappedCnt}건)"
         } catch {
-            $script:AssetByOldId.Clear()
-            $script:AssetByIp.Clear()
+            Set-AsanAssetDbIndex @{}
             $script:DbStatusText = "원본 CSV 파싱 오류: $($_.Exception.Message)"
         }
     }
@@ -710,8 +721,8 @@ function Write-AssetDbBatch {
 function Save-AssetDbUpdate {
     param([hashtable]$Records)
     $backup = ''
-    if (Test-FixedAssetDbPath -Path $OriginalSelfPath) {
-        $target = $OriginalSelfPath
+    if (Test-FixedAssetDbPath -Path $script:OriginalSelfPath) {
+        $target = $script:OriginalSelfPath
         $source = $target
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
         $backup = "$target.$stamp.$([guid]::NewGuid().ToString('N')).bak"

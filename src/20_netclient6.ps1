@@ -137,7 +137,6 @@ function Get-NetClient6Info {
             })[0]
             if (-not $exe) { return [pscustomobject]$info }
         }
-        Initialize-Nc6Win32Probe
         $clock = [Diagnostics.Stopwatch]::StartNew()
         if ($localProcesses.Count -eq 0) {
             $started = Start-Process -FilePath $exe -PassThru -ErrorAction Stop
@@ -152,6 +151,9 @@ function Get-NetClient6Info {
                 try {
                     $process.Refresh()
                     if ($process.HasExited -or $process.MainWindowHandle -eq [IntPtr]::Zero) { continue }
+                    Initialize-Nc6Win32Probe
+                    $remaining = 5000 - $clock.ElapsedMilliseconds
+                    if ($remaining -le 0) { break }
                     $values = [Nc6Win32Probe]::ReadControls($process.MainWindowHandle, [int[]]@($fields.Values), [int]$remaining)
                 } catch { Write-Verbose $_.Exception.Message; continue }
                 $score = @($values.Values | Where-Object { $_ }).Count

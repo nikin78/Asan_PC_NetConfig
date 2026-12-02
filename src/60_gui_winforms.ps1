@@ -10,34 +10,17 @@ function Initialize-AsanWinFormsHost {
         $compiler = [System.CodeDom.Compiler.CompilerParameters]::new()
         $compiler.CompilerOptions = '/langversion:5'
         Add-Type -CompilerParameters $compiler -TypeDefinition @'
-using System;
 using System.Runtime.InteropServices;
 public static class AsanDesktopDpi
 {
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
 
-    [DllImport("kernel32.dll")]
-    public static extern IntPtr GetConsoleWindow();
-
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hwnd, int command);
 }
 '@
     }
     [void][AsanDesktopDpi]::SetProcessDPIAware()
     [Windows.Forms.Application]::EnableVisualStyles()
-}
-
-function Hide-AsanGuiConsole {
-    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return }
-    $window = [AsanDesktopDpi]::GetConsoleWindow()
-    if ($window -ne [IntPtr]::Zero -and [AsanDesktopDpi]::ShowWindow($window, 0)) { $window }
-}
-
-function Show-AsanGuiConsole {
-    param([IntPtr]$Window)
-    [void][AsanDesktopDpi]::ShowWindow($Window, 5)
 }
 
 function Show-AsanGuiFatalError {

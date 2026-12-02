@@ -1,10 +1,15 @@
 ﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These callbacks render UI or dispatch work from an interactive workflow with its own confirmation.', Scope='Function', Target='^(New-Asan(GuiWorker|UiDialog)|Set-AsanUi.*|Start-Asan(Ui.*|WinFormsHost)|Update-AsanUi.*|Stop-AsanUiRestoreStep)$')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Application progress is displayed in the attached console.')]
 param()
 
 # Network and file operations run in an STA runspace. Controls stay on the UI thread.
 function Get-AsanGuiSnapshot {
     param([switch]$LoadDb)
-    if ($LoadDb) { Import-AsanAssetDB }
+    if ($LoadDb) {
+        Write-Host '[DB] 자산 목록 로드'
+        Import-AsanAssetDB
+        Write-Host "[DB] $script:DbStatusText"
+    }
     $devices = @(Get-ValidAsanAdapter -TypeFilter ALL)
     $info = Get-CurrentSystemNetInfo -UseConfiguredGatewayOnly
     $wifi = @($devices | Where-Object { (Get-AdapterConnectionType $_) -eq 'WIFI' })[0]
@@ -29,7 +34,7 @@ function Get-AsanGuiDbState {
         ByOldId = $script:AssetByOldId
         ByIp = $script:AssetByIp
         Status = $script:DbStatusText
-        Records = @($script:AssetByOldId.Values | Sort-Object OldID)
+        Records = $script:AssetRecords
     }
 }
 
@@ -118,7 +123,7 @@ function Invoke-AsanGuiIPv4 {
     $report = Get-AsanActivationReport -Nic $nic -IpAddress $Job.IP -OldName $Job.OldName -NewName $Job.Name
     if ($result.Status -eq 'Active' -and $Job.Type -eq 'WIFI') {
         $wifi = Get-WifiConnectionInfo -Nic (Get-AsanGuiJobAdapter $Job)
-        if (-not $wifi.Connected -or $wifi.SSID -ine $TargetWifiSSID) { $result.Status = 'Failed' }
+        if (-not $wifi.Connected -or -not ($wifi.SSID -ieq $TargetWifiSSID)) { $result.Status = 'Failed' }
     }
     $passed = $result.Status -eq 'Active' -and (Test-AsanActivationPing -Gateway $Job.Gateway)
     [pscustomobject]@{ Status = $result.Status; Passed = $passed; Report = $report }
@@ -178,9 +183,16 @@ function Invoke-AsanGuiActivation {
 }
 
 function New-AsanGuiWorker {
-    param($Definitions)
+    param($Definitions, [switch]$Async, [switch]$UseDefault)
     if ('Get-AsanGuiSnapshot' -notin $Definitions.Name) { throw 'GUI 작업 모듈을 초기화할 수 없습니다.' }
-    $state = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $state = if ($UseDefault) { [Management.Automation.Runspaces.InitialSessionState]::CreateDefault() }
+        else { [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2() }
+    if (-not $UseDefault) {
+        $modules = foreach ($name in 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Utility') {
+            Join-Path $PSHOME "Modules\$name\$name.psd1"
+        }
+        $state.ImportPSModule([string[]]$modules)
+    }
     foreach ($definition in $Definitions) {
         $body = $definition.Body.Extent.Text
         $entry = [Management.Automation.Runspaces.SessionStateFunctionEntry]::new($definition.Name, $body.Substring(1,$body.Length - 2))
@@ -188,14 +200,15 @@ function New-AsanGuiWorker {
     }
     foreach ($name in 'AppVersion','EmbeddedSiteConfig','FixedSubnetMask','FixedPrefixLen','FixedDnsPrimary','FixedDnsSecond',
             'TargetWifiSSID','BackupServerIp','SupportExt','RecycleModels','DisposalModels','OldAssetRegex','NewAssetRegex',
-            'RawAssetRegex','StageDir','SelfBatPath','OriginalLaunchDir','OriginalSelfPath','ExcludedNicPattern','ErrorActionPreference') {
+            'RawAssetRegex','AssetCellErrorPattern','StageDir','SelfBatPath','OriginalLaunchDir','OriginalSelfPath',
+            'ExcludedNicPattern','ErrorActionPreference') {
         $state.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new($name,(Get-Variable -Name $name -ValueOnly),''))
     }
     $worker = [runspacefactory]::CreateRunspace($state)
     try {
         $worker.ApartmentState = 'STA'
         $worker.ThreadOptions = 'ReuseThread'
-        $worker.Open()
+        if ($Async) { $worker.OpenAsync() } else { $worker.Open() }
         $worker
     } catch {
         $worker.Dispose()
@@ -203,10 +216,60 @@ function New-AsanGuiWorker {
     }
 }
 
+function Test-AsanGuiWorkerCommand {
+    param([Management.Automation.Runspaces.Runspace]$Worker)
+    $required = 'Add-Type','ConvertFrom-Json','ConvertTo-Json','Get-ChildItem','Get-Item','Get-ItemProperty',
+        'Get-Process','New-Item','Set-ItemProperty','Sort-Object','Start-Process','Test-Path'
+    $commands = $Worker.SessionStateProxy.InvokeCommand
+    foreach ($name in $required) {
+        if (-not $commands.GetCommand($name, 'Cmdlet')) { return $false }
+    }
+    $true
+}
+
+function Start-AsanUiWorker {
+    param($Definitions, [switch]$UseDefault)
+    $ui = $script:AsanGui
+    $ui.WorkerDefinitions = $Definitions
+    $ui.WorkerUsesDefault = $UseDefault.IsPresent
+    try {
+        $ui.Worker = New-AsanGuiWorker $Definitions -Async -UseDefault:$UseDefault
+    } catch {
+        if ($UseDefault) { throw }
+        Start-AsanUiWorker $Definitions -UseDefault
+        return
+    }
+    $ui.TaskTimer.Interval = 25
+    $ui.TaskTimer.Start()
+    Set-AsanUiStatus '작업 환경을 준비하는 중입니다.' -Tone Working -Log
+}
+
+function Receive-AsanUiWorker {
+    $ui = $script:AsanGui
+    $state = $ui.Worker.RunspaceStateInfo
+    if ($state.State -eq 'Opening') { return }
+    $ui.TaskTimer.Stop()
+    $ui.TaskTimer.Interval = 120
+    try {
+        if ($state.State -eq 'Opened' -and (Test-AsanGuiWorkerCommand $ui.Worker)) {
+            $ui.WorkerDefinitions = $null
+            Start-AsanUiRefresh
+            return
+        }
+        if ($ui.WorkerUsesDefault) { throw "GUI 작업 환경이나 필수 PowerShell 명령을 열 수 없습니다. $($state.Reason)" }
+        $ui.Worker.Dispose()
+        $ui.Worker = $null
+        Start-AsanUiWorker $ui.WorkerDefinitions -UseDefault
+    } catch {
+        $ui.StartupError = $_
+        $ui.Form.Close()
+    }
+}
+
 function Start-AsanUiTask {
     param([string]$Title, [string]$Operation, [hashtable]$Inputs = @{}, [scriptblock]$Complete)
     $ui = $script:AsanGui
-    if ($ui.Active) { return }
+    if ($ui.Active -or -not $ui.Worker -or $ui.Worker.RunspaceStateInfo.State -ne 'Opened') { return }
     $job = [powershell]::Create()
     $job.Runspace = $ui.Worker
     [void]$job.AddCommand($Operation).AddParameters($Inputs)
@@ -222,7 +285,10 @@ function Receive-AsanUiTask {
     $ui = $script:AsanGui
     if (-not $ui -or $ui.ReceivingTask) { return }
     $job = $ui.Active
-    if (-not $job) { return }
+    if (-not $job) {
+        if ($ui.WorkerDefinitions) { Receive-AsanUiWorker }
+        return
+    }
     $ui.ReceivingTask = $true
     try {
         $pendingLines = [Collections.Generic.List[string]]::new()
@@ -238,6 +304,7 @@ function Receive-AsanUiTask {
             $stamp = Get-Date
             $batch = ($pendingLines | ForEach-Object { '{0:HH:mm:ss}  {1}' -f $stamp, $_ }) -join [Environment]::NewLine
             $ui.Log.AppendText($batch + [Environment]::NewLine)
+            Write-Host $batch
         }
         if (-not $job.Pending.IsCompleted) { return }
         $failure = $null
@@ -264,7 +331,9 @@ function Add-AsanUiLog {
     param([string]$Text)
     if (-not $Text.Trim()) { return }
     $log = $script:AsanGui.Log
-    $log.AppendText(('{0:HH:mm:ss}  {1}' -f (Get-Date), $Text.Trim()) + [Environment]::NewLine)
+    $line = '{0:HH:mm:ss}  {1}' -f (Get-Date), $Text.Trim()
+    $log.AppendText($line + [Environment]::NewLine)
+    Write-Host $line
 }
 
 function Set-AsanUiStatus {
@@ -330,8 +399,9 @@ function Update-AsanUiLogLayout {
 function Sync-AsanUiAction {
     $ui = $script:AsanGui
     if (-not ($ui.Apply -and $ui.Register)) { return }
-    $ui.Form.UseWaitCursor = [bool]$ui.Active
-    $busy = if ($ui.Active) { '현재 작업이 진행 중입니다. 완료 후 다시 시도하세요.' }
+    $working = $ui.Active -or -not $ui.Worker -or $ui.WorkerDefinitions
+    $ui.Form.UseWaitCursor = $working
+    $busy = if ($working) { '현재 작업이 진행 중입니다. 완료 후 다시 시도하세요.' }
     $restoreLock = if ($busy) { $busy } elseif ($ui.RestoreJob) { '진행 중인 복원 단계를 먼저 완료하세요.' }
     $notReady = if (-not $ui.Info) { 'PC 정보를 불러오려면 새로고침하세요.' }
     $invalid = if ($restoreLock) { $restoreLock }
@@ -496,6 +566,7 @@ function Set-AsanUiDbState {
     $ui = $script:AsanGui
     $script:AssetByOldId = $Db.ByOldId
     $script:AssetByIp = $Db.ByIp
+    $script:AssetRecords = $Db.Records
     $ui.Records = $Db.Records
     $ui.DbStatus.Text = $Db.Status
     $ui.Tooltip.SetToolTip($ui.DbStatus,$Db.Status)
@@ -848,7 +919,7 @@ function Open-AsanUiDbDialog {
         Set-AsanUiStatus 'XLSX는 한 개만 선택하세요. CSV는 주간·야간 파일을 함께 선택할 수 있습니다.' -Tone Error
         return
     }
-    $target = if (Test-FixedAssetDbPath $OriginalSelfPath) { '원본 배치를 백업하고 내장 DB를 갱신합니다.' }
+    $target = if (Test-FixedAssetDbPath $script:OriginalSelfPath) { '원본 배치를 백업하고 내장 DB를 갱신합니다.' }
         else { '고정 로컬 바탕화면에 내장 DB를 갱신한 새 배치를 저장합니다.' }
     if (-not (Confirm-AsanUi '자산 DB 갱신' "$target 계속할까요?")) { return }
     Start-AsanUiTask '작업표를 읽고 내장 DB를 갱신하는 중입니다.' 'Update-AsanGuiDbFile' @{ Paths = $paths } {
@@ -1242,13 +1313,13 @@ function Start-AsanWinFormsHost {
     Initialize-AsanWinFormsHost
     $form = New-AsanGuiForm
     try {
-        $script:AsanGui.Worker = New-AsanGuiWorker $Definitions
+        $script:AsanGui.WorkerDefinitions = $Definitions
         $form.Add_Shown({
-            try { $script:AsanHiddenConsole = Hide-AsanGuiConsole }
-            catch { Write-Verbose $_.Exception.Message }
-            try { Start-AsanUiRefresh } catch { Show-AsanUiError $_ }
+            try { Start-AsanUiWorker $script:AsanGui.WorkerDefinitions }
+            catch { $script:AsanGui.StartupError = $_; $script:AsanGui.Form.Close() }
         })
         [void]$form.ShowDialog()
+        if ($script:AsanGui.StartupError) { throw $script:AsanGui.StartupError }
         return [bool]$script:AsanGui.RebootRequested
     } finally {
         Close-AsanGui

@@ -192,51 +192,42 @@ function Initialize-AsanSiteConfig {
         [string]$LaunchDir = $script:OriginalLaunchDir,
         [string]$EmbeddedPayload = $script:EmbeddedSiteConfig
     )
-    $localMap = @{}
-    if (-not [string]::IsNullOrWhiteSpace($LaunchDir)) {
-        foreach ($rel in 'site.local.json', 'config\site.local.json') {
-            try {
-                $candidatePath = Join-Path $LaunchDir $rel
-                if ([IO.File]::Exists($candidatePath)) {
-                    $localMap = Read-AsanSiteConfigMap -JsonText ([IO.File]::ReadAllText($candidatePath, [Text.Encoding]::UTF8))
-                    break
-                }
-            } catch {
-                Write-Verbose "실행 폴더 site.local.json 로드 건너뜀: $($_.Exception.Message)"
-            }
-        }
-    }
-
-    $embeddedMap = @{}
-    $siteToken = '@ASAN_' + 'SITE_CONFIG@'
-    if (-not [string]::IsNullOrWhiteSpace($EmbeddedPayload) -and $EmbeddedPayload -cne $siteToken) {
-        try {
-            $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($EmbeddedPayload.Trim()))
-            $embeddedMap = Read-AsanSiteConfigMap -JsonText $decoded
-        } catch {
-            Write-Verbose "내장 사이트 설정 디코딩 건너뜀: $($_.Exception.Message)"
-        }
-    }
-
     $keys = @('ASAN_DNS_PRIMARY', 'ASAN_DNS_SECONDARY', 'ASAN_WIFI_SSID', 'ASAN_BACKUP_SERVER', 'ASAN_SUPPORT_EXTENSION')
     $resolved = @{}
     $sources = @{}
     foreach ($key in $keys) {
         $resolved[$key] = ''
         $sources[$key] = 'Missing'
-        $candidates = @(
-            @{ Source = 'Process';   Value = Get-AsanEnvironmentValue -Name $key -Scope 'Process' }
-            @{ Source = 'User';      Value = Get-AsanEnvironmentValue -Name $key -Scope 'User' }
-            @{ Source = 'Machine';   Value = Get-AsanEnvironmentValue -Name $key -Scope 'Machine' }
-            @{ Source = 'LocalJson'; Value = [string]$localMap[$key] }
-            @{ Source = 'Embedded';  Value = [string]$embeddedMap[$key] }
-        )
-        foreach ($cand in $candidates) {
-            $val = ([string]$cand.Value).Trim()
+        foreach ($scope in 'Process', 'User', 'Machine') {
+            $val = (Get-AsanEnvironmentValue -Name $key -Scope $scope).Trim()
             if (Test-AsanSiteSettingValue -Key $key -Value $val) {
                 $resolved[$key] = $val
-                $sources[$key] = $cand.Source
+                $sources[$key] = $scope
                 break
+            }
+        }
+    }
+    foreach ($source in 'LocalJson', 'Embedded') {
+        $missing = @($keys | Where-Object { -not $resolved[$_] })
+        if (-not $missing.Count) { break }
+        $map = @{}
+        try {
+            if ($source -eq 'LocalJson' -and $LaunchDir) {
+                $path = [IO.Path]::Combine($LaunchDir, 'site.local.json')
+                if ([IO.File]::Exists($path)) {
+                    $map = Read-AsanSiteConfigMap -JsonText ([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8))
+                }
+            } elseif ($source -eq 'Embedded' -and $EmbeddedPayload -and $EmbeddedPayload -cne ('@ASAN_' + 'SITE_CONFIG@')) {
+                $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($EmbeddedPayload.Trim()))
+                $map = Read-AsanSiteConfigMap -JsonText $decoded
+            }
+        } catch {
+            Write-Verbose "현장 설정 원본 $source 로드 건너뜀 · $($_.Exception.Message)"
+        }
+        foreach ($key in $missing) {
+            if (Test-AsanSiteSettingValue -Key $key -Value $map[$key]) {
+                $resolved[$key] = $map[$key]
+                $sources[$key] = $source
             }
         }
     }

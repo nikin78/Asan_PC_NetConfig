@@ -192,7 +192,10 @@ $form = New-AsanGuiForm
 $timer = [Windows.Forms.Timer]::new()
 $timer.Interval = 45
 $form.Add_Shown({
-    try { Start-AsanUiRefresh } catch { $script:guiTest.Error = $_ }
+    try {
+        Assert-Gui (-not $script:AsanGui.Worker) 'Form reaches Shown before the worker is created'
+        Start-AsanUiWorker $mock.Ast.EndBlock.Statements
+    } catch { $script:guiTest.Error = $_ }
     $timer.Start()
 })
 $form.Add_FormClosed({ $script:guiTest.Closed = $true })
@@ -201,6 +204,7 @@ $timer.Add_Tick({
     $ui = $script:AsanGui
     try {
         if ($script:guiTest.Error) { throw $script:guiTest.Error }
+        if ($ui.StartupError) { throw $ui.StartupError }
         if ((Get-Date) -gt $script:guiTest.Deadline) { throw 'GUI test timed out.' }
         if ($ui.Active) { $script:guiTest.Ticks++; return }
         if (-not $ui.Info) { return }
@@ -293,9 +297,9 @@ $timer.Add_Tick({
     }
 })
 try {
-    $script:AsanGui.Worker = New-AsanGuiWorker $mock.Ast.EndBlock.Statements
     [void]$form.ShowDialog()
     if ($script:guiTest.Error) { throw $script:guiTest.Error }
+    if ($script:AsanGui.StartupError) { throw $script:AsanGui.StartupError }
     Assert-Gui ($script:guiTest.Finished -and $script:guiTest.Closed) 'ShowDialog returns after normal FormClosed'
 } finally {
     $timer.Dispose()

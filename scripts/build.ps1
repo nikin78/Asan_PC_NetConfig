@@ -5,15 +5,16 @@
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -EmbedDb
-#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -SiteConfig .\config\site.local.json
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -SiteConfig
 # ============================================================================
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$ProjectRoot = '',
     [string]$OutputPath  = '',
     [string]$AssetDbPath = '',
-    [Alias('SiteConfigPath')]
-    [string]$SiteConfig  = '',
+    [switch]$SiteConfig,
+    [Parameter(Position = 0)][string]$SiteConfigPath = '',
     [switch]$EmbedDb
 )
 
@@ -97,18 +98,13 @@ function ConvertTo-EmbeddedSiteConfig {
 
 $siteConfigFile = ''
 $embeddedSiteB64 = ''
-if ($PSBoundParameters.ContainsKey('SiteConfig')) {
-    if ([string]::IsNullOrWhiteSpace($SiteConfig) -or -not (Test-Path -LiteralPath $SiteConfig -PathType Leaf)) {
-        throw "Specified -SiteConfig file was not found: $SiteConfig"
+if ($SiteConfig -or $EmbedDb -or $PSBoundParameters.ContainsKey('SiteConfigPath')) {
+    $siteConfigFile = if ($PSBoundParameters.ContainsKey('SiteConfigPath')) { $SiteConfigPath }
+        else { Join-Path $ProjectRoot 'config\site.local.json' }
+    if (-not $siteConfigFile -or -not (Test-Path -LiteralPath $siteConfigFile -PathType Leaf)) {
+        throw "Site configuration file not found. Set up config\site.local.json or pass -SiteConfigPath: $siteConfigFile"
     }
-    $siteConfigFile = (Get-Item -LiteralPath $SiteConfig).FullName
-} elseif ($EmbedDb) {
-    $defaultSitePath = Join-Path $ProjectRoot 'config\site.local.json'
-    if (Test-Path -LiteralPath $defaultSitePath -PathType Leaf) {
-        $siteConfigFile = $defaultSitePath
-    }
-}
-if ($siteConfigFile) {
+    $siteConfigFile = (Get-Item -LiteralPath $siteConfigFile).FullName
     $embeddedSiteB64 = ConvertTo-EmbeddedSiteConfig -Path $siteConfigFile
 }
 
