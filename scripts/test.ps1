@@ -401,11 +401,18 @@ $native = Invoke-NativeCommandCP949 -FilePath $nativeHost -Arguments "-NoProfile
 Assert-Equal $native.ExitCode -1 'A hung child command returns a failure within its configured deadline'
 Assert-Equal ($native.StdErr -match '1500 ms') $true 'Native timeout is reported in the result'
 Assert-Equal (Invoke-NativeCommandCP949 -FilePath 'cmd.exe' -Arguments '/d /c exit 7').ExitCode 7 'Native command preserves a real exit code'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $compiler = New-Object System.CodeDom.Compiler.CompilerParameters
 $compiler.CompilerOptions = '/langversion:5'
+[void]$compiler.ReferencedAssemblies.Add('System.dll')
+[void]$compiler.ReferencedAssemblies.Add('System.Windows.Forms.dll')
+[void]$compiler.ReferencedAssemblies.Add('System.Drawing.dll')
 Add-Type -CompilerParameters $compiler -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
 
 public static class Nc6TestControls
 {
@@ -416,13 +423,75 @@ public static class Nc6TestControls
     [DllImport("user32.dll")]
     public static extern bool DestroyWindow(IntPtr hwnd);
 
+    [DllImport("user32.dll")]
+    public static extern int SetWindowLong(IntPtr hwnd, int index, int value);
+
     public static IntPtr Create(string className, string text, IntPtr parent, int id)
     {
         int style = parent == IntPtr.Zero ? 0 : 0x40000000;
-        IntPtr hwnd = CreateWindowEx(0, className, text, style, 0, 0, 20, 20,
+        return CreateWithStyle(className, text, parent, id, style);
+    }
+
+    public static IntPtr CreateWithStyle(string className, string text, IntPtr parent, int id, int style)
+    {
+        IntPtr hwnd = CreateWindowEx(0, className, text, style, 0, 0, 80, 22,
             parent, (IntPtr)id, IntPtr.Zero, IntPtr.Zero);
         if (hwnd == IntPtr.Zero) throw new InvalidOperationException("Unable to create Win32 test control");
         return hwnd;
+    }
+}
+
+public sealed class Nc6CaptureForm : Form
+{
+    public List<string> Commands { get; private set; }
+    public int ButtonClicks { get; private set; }
+
+    public Nc6CaptureForm()
+    {
+        Commands = new List<string>();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x0111)
+        {
+            long wp = m.WParam.ToInt64();
+            int ctrlId = (int)(wp & 0xFFFF);
+            int code = (int)((wp >> 16) & 0xFFFF);
+            Commands.Add(ctrlId.ToString() + ":" + code.ToString());
+            if (ctrlId == 1 && code == 0) ButtonClicks++;
+        }
+        base.WndProc(ref m);
+    }
+}
+
+public sealed class Nc6TamperReadBackWindow : NativeWindow
+{
+    private readonly string forcedText;
+
+    public Nc6TamperReadBackWindow(IntPtr handle, string forced)
+    {
+        forcedText = forced ?? String.Empty;
+        AssignHandle(handle);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x000E)
+        {
+            m.Result = (IntPtr)forcedText.Length;
+            return;
+        }
+        if (m.Msg == 0x000D)
+        {
+            int maxChars = Math.Max(0, m.WParam.ToInt32() - 1);
+            string clipped = forcedText.Length > maxChars ? forcedText.Substring(0, maxChars) : forcedText;
+            char[] chars = (clipped + "\0").ToCharArray();
+            Marshal.Copy(chars, 0, m.LParam, chars.Length);
+            m.Result = (IntPtr)clipped.Length;
+            return;
+        }
+        base.WndProc(ref m);
     }
 }
 '@
@@ -479,6 +548,202 @@ try {
         Assert-Equal $nc.NetClientDetailLoc '' 'NetClient6 does not merge data from different windows'
     } finally {
         foreach ($window in $windows) { [void][Nc6TestControls]::DestroyWindow($window) }
+    }
+}
+
+# Regression: Nc6Win32Probe.WriteControls safety guards (writable Edit + Read-Back + WM_COMMAND vs ES_READONLY / Disabled / non-Edit / ReadBackMismatch).
+& {
+    $hostForm = [Nc6CaptureForm]::new()
+    $tamperHook = $null
+    try {
+        $hostForm.ShowInTaskbar = $false
+        $hostForm.Opacity = 0
+        $hostForm.Show()
+        $wsVisibleChild = 0x50000000
+        $esReadOnly = 0x0800
+        $wsDisabled = 0x08000000
+
+        [void][Nc6TestControls]::CreateWithStyle('Edit', 'OLD-ID', $hostForm.Handle, 1070, $wsVisibleChild)
+        [void][Nc6TestControls]::CreateWithStyle('Edit', 'OLD-EMP', $hostForm.Handle, 1050, $wsVisibleChild)
+        [void][Nc6TestControls]::CreateWithStyle('Edit', 'OLD-LOC', $hostForm.Handle, 1089, $wsVisibleChild)
+        [void][Nc6TestControls]::CreateWithStyle('Edit', 'LOCKED-DEPT', $hostForm.Handle, 1085, ($wsVisibleChild -bor $esReadOnly))
+        [void][Nc6TestControls]::CreateWithStyle('Edit', 'DISABLED-DEPT', $hostForm.Handle, 1053, ($wsVisibleChild -bor $wsDisabled))
+        $tamperEdit = [Nc6TestControls]::CreateWithStyle('Edit', 'ORIG', $hostForm.Handle, 1087, $wsVisibleChild)
+        $tamperHook = [Nc6TamperReadBackWindow]::new($tamperEdit, 'TAMPERED')
+        [void][Nc6TestControls]::CreateWithStyle('Button', '저장', $hostForm.Handle, 1, $wsVisibleChild)
+        $wfBox = [Windows.Forms.TextBox]::new()
+        $wfBox.Text = 'WF-BOX'
+        $hostForm.Controls.Add($wfBox)
+        [void][Nc6TestControls]::SetWindowLong($wfBox.Handle, -12, 1051)
+
+        $writeInput = @{
+            1070 = 'C269803D8'
+            1050 = '90000001'
+            1089 = '본관 3층 예시실'
+            1085 = '변경시도부서'
+            1053 = '비활성부서'
+            1087 = '예시본관'
+            1051 = '홍길동예시'
+            1063 = 'EQ-0001'
+            1    = '절대클릭금지'
+        }
+        $writeRes = [Nc6Win32Probe]::WriteControls($hostForm.Handle, $writeInput, 3000)
+
+        Assert-Equal $writeRes.AutoFilled.Count 3 'WriteControls marks only verified writable Edit controls as AutoFilled'
+        Assert-Equal $writeRes.AutoFilled[1070] 'C269803D8' 'Asset ID 1070 auto-filled and verified by Read-Back'
+        Assert-Equal $writeRes.AutoFilled[1050] '90000001' 'Employee ID 1050 auto-filled and verified by Read-Back'
+        Assert-Equal $writeRes.AutoFilled[1089] '본관 3층 예시실' 'Detail location 1089 auto-filled and verified by Read-Back'
+        Assert-Equal ($hostForm.Commands -contains '1070:1024' -and $hostForm.Commands -contains '1070:768') $true 'Parent form receives EN_UPDATE and EN_CHANGE for 1070'
+        Assert-Equal $hostForm.ButtonClicks 0 'WriteControls never clicks buttons'
+
+        Assert-Equal $writeRes.ManualRequired.ContainsKey(1085) $true 'ES_READONLY Edit control is rejected into ManualRequired'
+        Assert-Equal $writeRes.Reasons[1085] 'ReadOnly' 'ES_READONLY reason recorded'
+        Assert-Equal $writeRes.ManualRequired.ContainsKey(1053) $true 'Disabled Edit control is rejected into ManualRequired'
+        Assert-Equal $writeRes.Reasons[1053] 'Disabled' 'Disabled reason recorded'
+        Assert-Equal $writeRes.ManualRequired.ContainsKey(1087) $true 'Read-Back mismatch is rejected into ManualRequired'
+        Assert-Equal $writeRes.Reasons[1087] 'ReadBackMismatch' 'ReadBackMismatch reason recorded'
+        Assert-Equal $writeRes.ManualRequired.ContainsKey(1051) $true 'Non-native Edit class is ignored into ManualRequired'
+        Assert-Equal $writeRes.ManualRequired.ContainsKey(1063) $true 'Missing CtrlId is classified as ManualRequired'
+        Assert-Equal $wfBox.Text 'WF-BOX' 'Non-native WinForms TextBox content remains untouched'
+
+        $verifyRead = [Nc6Win32Probe]::ReadControls($hostForm.Handle, [int[]]@(1070, 1085, 1053), 2000)
+        Assert-Equal $verifyRead[1070] 'C269803D8' 'ReadControls confirms persisted 1070 text'
+        Assert-Equal $verifyRead[1085] 'LOCKED-DEPT' 'ES_READONLY Edit preserves original value'
+        Assert-Equal $verifyRead[1053] 'DISABLED-DEPT' 'Disabled Edit preserves original value'
+    } finally {
+        if ($tamperHook) { $tamperHook.ReleaseHandle() }
+        $hostForm.Close()
+        $hostForm.Dispose()
+    }
+}
+
+# Regression: Find-AsanNetClientInstaller priority order, newest LastWriteTime selection, depth-2 limit, and autofill workflow.
+& {
+    $ncFixture = Join-Path $PSScriptRoot ('nc6-installer-' + [guid]::NewGuid().ToString('N'))
+    $adminWin10 = Join-Path $ncFixture 'Users\admin\드라이버(win10_x64)'
+    $profileRootMock = Join-Path $ncFixture 'Users\operator'
+    $profileWin10 = Join-Path $profileRootMock '드라이버(win10_x64)'
+    $singularAdminWin10 = Join-Path $ncFixture 'User\admin\드라이버(win10_x64)'
+    $adminWin11 = Join-Path $ncFixture 'Users\admin\드라이버(win11_x64)'
+    $localDriverDepth2 = Join-Path $ncFixture '드라이버(local)\sub1\sub2'
+    $tooDeepDir = Join-Path $ncFixture '드라이버(local)\sub1\sub2\sub3'
+    $oldUserProfile = $env:USERPROFILE
+    $oldLaunchDir = $script:OriginalLaunchDir
+
+    $olderExe = Join-Path $adminWin10 'n6iclient_old.exe'
+    $newerExe = Join-Path $adminWin10 'pkg\n6iclient_latest.exe'
+    $profileExe = Join-Path $profileWin10 'n6iclient_profile.exe'
+    $singularExe = Join-Path $singularAdminWin10 'n6iclient_singular.exe'
+    $depth2Exe = Join-Path $localDriverDepth2 'n6iclient_depth2.exe'
+    $tooDeepExe = Join-Path $tooDeepDir 'n6iclient_toodeep.exe'
+
+    $pathMap = @{
+        'C:\Users\admin'                   = (Join-Path $ncFixture 'Users\admin')
+        'C:\Users\admin\드라이버(win10_x64)' = $adminWin10
+        'C:\User\admin'                    = (Join-Path $ncFixture 'User\admin')
+        'C:\User\admin\드라이버(win10_x64)'  = $singularAdminWin10
+        'C:\Users\admin\드라이버(win11_x64)' = $adminWin11
+        'C:\드라이버(win10_x64)'             = (Join-Path $ncFixture 'RootWin10')
+        'C:\User\admin\드라이버(win11_x64)'  = (Join-Path $ncFixture 'User\admin\드라이버(win11_x64)')
+        'C:\드라이버(win11_x64)'             = (Join-Path $ncFixture 'RootWin11')
+        'C:\'                              = $ncFixture
+    }
+    function Resolve-NcFixturePath {
+        param([string]$InputPath)
+        if ($pathMap.ContainsKey($InputPath)) { return $pathMap[$InputPath] }
+        return $InputPath
+    }
+    function Test-Path {
+        param($LiteralPath, $PathType)
+        $mapped = Resolve-NcFixturePath $LiteralPath
+        if (-not $mapped -or -not $mapped.StartsWith($ncFixture, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        Microsoft.PowerShell.Management\Test-Path -LiteralPath $mapped -PathType $PathType
+    }
+    function Get-ChildItem {
+        [CmdletBinding()]
+        param($LiteralPath, $Filter, [switch]$Directory, [switch]$File, [switch]$Recurse, [uint32]$Depth)
+        $mapped = Resolve-NcFixturePath $LiteralPath
+        if (-not $mapped -or -not $mapped.StartsWith($ncFixture, [StringComparison]::OrdinalIgnoreCase)) { return }
+        if ($Directory) {
+            Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $mapped -Directory -ErrorAction SilentlyContinue
+            return
+        }
+        if (-not ($File -and $Recurse -and $Depth -eq 2)) {
+            throw "Expected bounded Depth 2 search for NetClient6 installer, got Depth=$Depth."
+        }
+        Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $mapped -Filter $Filter -File -Recurse -Depth $Depth -ErrorAction SilentlyContinue
+    }
+
+    try {
+        foreach ($dir in @((Split-Path -Parent $newerExe), $profileWin10, $singularAdminWin10, $adminWin11, $localDriverDepth2, $tooDeepDir)) {
+            [void][IO.Directory]::CreateDirectory($dir)
+        }
+        foreach ($exe in @($olderExe, $newerExe, $profileExe, $singularExe, $depth2Exe, $tooDeepExe)) {
+            [IO.File]::WriteAllText($exe, 'mock-installer')
+        }
+        [IO.File]::SetLastWriteTimeUtc($olderExe, [datetime]::UtcNow.AddHours(-5))
+        [IO.File]::SetLastWriteTimeUtc($newerExe, [datetime]::UtcNow.AddMinutes(-1))
+
+        $env:USERPROFILE = $profileRootMock
+        $script:OriginalLaunchDir = $ncFixture
+
+        Assert-Equal (Find-AsanNetClientInstaller) $newerExe '1st priority folder selects newest n6iclient_*.exe'
+        [IO.File]::Delete($newerExe)
+        Assert-Equal (Find-AsanNetClientInstaller) $olderExe '1st priority folder falls back to remaining installer'
+        [IO.File]::Delete($olderExe)
+        Assert-Equal (Find-AsanNetClientInstaller) $profileExe '2nd priority %USERPROFILE%\드라이버(win10_x64) is searched next'
+        [IO.File]::Delete($profileExe)
+        Assert-Equal (Find-AsanNetClientInstaller) $singularExe '3rd priority singular C:\User\admin\드라이버(win10_x64) fallback works'
+        [IO.File]::Delete($singularExe)
+        Assert-Equal (Find-AsanNetClientInstaller) $depth2Exe '4th priority local driver folder finds installer within depth 2'
+        [IO.File]::Delete($depth2Exe)
+        Assert-Equal (Find-AsanNetClientInstaller) $null 'Installer deeper than depth 2 is ignored'
+
+        # Workflow test: adaptive polling + WriteControls + cancellation without launching real processes.
+        [IO.File]::WriteAllText($singularExe, 'mock-installer')
+        $wfForm = [Nc6CaptureForm]::new()
+        try {
+            $wfForm.ShowInTaskbar = $false
+            $wfForm.Opacity = 0
+            $wfForm.Show()
+            [void][Nc6TestControls]::CreateWithStyle('Edit', '', $wfForm.Handle, 1070, 0x50000000)
+            [void][Nc6TestControls]::CreateWithStyle('Edit', 'FIXED', $wfForm.Handle, 1085, 0x50000800)
+
+            $launchedPaths = [Collections.Generic.List[string]]::new()
+            function Start-Process {
+                param($FilePath, $WorkingDirectory, [switch]$PassThru)
+                $launchedPaths.Add("$FilePath|$WorkingDirectory|$PassThru")
+                $p = [pscustomobject]@{ HasExited = $true }
+                $p | Add-Member ScriptMethod Dispose {}
+                $p
+            }
+            function Start-Sleep { param([int]$Milliseconds) $null = $Milliseconds }
+            function Get-AsanNetClientWindow {
+                $script:ncPollCount++
+                if ($script:ncPollCount -lt 2) {
+                    return [pscustomobject]@{ IsRunning = $false; WindowHandle = [IntPtr]::Zero; ControlCount = 0; InstalledExe = '' }
+                }
+                [pscustomobject]@{ IsRunning = $true; WindowHandle = $wfForm.Handle; ControlCount = 2; InstalledExe = '' }
+            }
+            $script:ncPollCount = 0
+            $wfRes = Invoke-AsanNetClientInstallAndAutofill -InstallerPath $singularExe -FieldValues @{ 1070 = 'c269803d8_'; 1085 = '예시부서' } -TimeoutSeconds 5 6>$null
+            Assert-Equal $wfRes.Status 'Completed' 'Installer workflow polls until NetClient6 window appears and completes'
+            Assert-Equal $wfRes.AutoFilled[1070] 'C269803D8' 'Workflow normalizes trailing underscore on 1070 and writes value'
+            Assert-Equal $wfRes.ManualRequired[1085] '예시부서' 'Workflow classifies read-only 1085 as ManualRequired'
+            Assert-Equal $launchedPaths.Count 1 'Workflow launches the discovered installer once'
+
+            $cancelToken = @{ Cancelled = $true }
+            $cancelRes = Invoke-AsanNetClientInstallAndAutofill -SkipInstall -FieldValues @{ 1070 = 'C269803D8' } -CancelState $cancelToken 6>$null
+            Assert-Equal $cancelRes.Status 'Cancelled' 'User cancellation exits polling immediately'
+            Assert-Equal $cancelRes.ManualRequired[1070] 'C269803D8' 'Cancelled workflow preserves fields in ManualRequired'
+        } finally {
+            $wfForm.Close()
+            $wfForm.Dispose()
+        }
+    } finally {
+        $env:USERPROFILE = $oldUserProfile
+        $script:OriginalLaunchDir = $oldLaunchDir
+        if ([IO.Directory]::Exists($ncFixture)) { [IO.Directory]::Delete($ncFixture, $true) }
     }
 }
 & {

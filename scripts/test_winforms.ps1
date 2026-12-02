@@ -183,8 +183,48 @@ $mock = {
 
     function Invoke-AsanGuiActivation {
         param($Job,[switch]$Reset)
-        if (-not $Reset -or $Job.Index -ne 7) { throw 'Revalidation did not target the same wired adapter.' }
-        [pscustomobject]@{ Passed=$true }
+        if ($Job) {
+            if (-not $Reset -or $Job.Index -ne 7) { throw 'Revalidation did not target the same wired adapter.' }
+            return [pscustomobject]@{ Passed=$true }
+        }
+        if ($Reset) { throw 'Standalone Ping check should not reset the adapter.' }
+        [pscustomobject]@{ Passed=$true; Status='Active'; Type='WIRED' }
+    }
+
+    function Get-AsanGuiNetClientPlan {
+        param()
+        [pscustomobject]@{
+            Window    = [pscustomobject]@{ IsRunning = $false; WindowHandle = [IntPtr]::Zero; ControlCount = 0; InstalledExe = '' }
+            Installer = $null
+        }
+    }
+
+    function Invoke-AsanNetClientInstallAndAutofill {
+        param([string]$InstallerPath = '', [switch]$SkipInstall, [hashtable]$FieldValues = @{}, [int]$TimeoutSeconds = 90, [hashtable]$CancelState)
+        $null = $TimeoutSeconds, $CancelState
+        Start-Sleep -Milliseconds 120
+        if (-not $SkipInstall -and $InstallerPath -notlike '*n6iclient_*.exe') {
+            throw "Unexpected NetClient6 installer path: $InstallerPath"
+        }
+        $auto = @{}
+        $manual = @{}
+        $reasons = @{}
+        foreach ($id in $FieldValues.Keys) {
+            $intId = [int]$id
+            if ($intId -in 1070, 1050, 1089) {
+                $auto[$intId] = [string]$FieldValues[$id]
+            } else {
+                $manual[$intId] = [string]$FieldValues[$id]
+                $reasons[$intId] = 'ReadOnly'
+            }
+        }
+        [pscustomobject]@{
+            Status         = 'Completed'
+            AutoFilled     = $auto
+            ManualRequired = $manual
+            Reasons        = $reasons
+            ReadBack       = $auto
+        }
     }
 
     function Set-AsanComputerIdentity {
@@ -205,9 +245,15 @@ function Select-AsanUiWifiInstaller {
     'C:\Fixture\WiFi(ASAN)_자동설정.exe'
 }
 
+function Select-AsanUiNetClientInstaller {
+    $script:guiTest.ManualNc6File = $true
+    'C:\Fixture\n6iclient_mock.exe'
+}
+
 function Copy-AsanUiText {
     param([string]$Text)
-    $script:guiTest.CopiedEmployee = $Text
+    $script:guiTest.LastCopied = $Text
+    if (-not $script:guiTest.CopiedEmployee) { $script:guiTest.CopiedEmployee = $Text }
 }
 
 function Hide-AsanGuiConsole {
@@ -264,6 +310,9 @@ $timer.Add_Tick({
         if (-not $ui.Info) { return }
         if (-not $script:guiTest.BackupAdapterStarted) {
             $script:guiTest.BackupAdapterStarted = $true
+            Assert-Gui (-not $ui.NetClientButton.Enabled -and
+                $ui.NetClientButton.Tag.Reason -eq '네트워크 개통 확인 후 활성화됩니다' -and
+                $ui.Tooltip.GetToolTip($ui.NetClientButton) -eq '네트워크 개통 확인 후 활성화됩니다') 'NetClient6 button starts disabled with activation requirement tooltip'
             Assert-Gui ($ui.BackupAdapter.Enabled -and $ui.BackupAdapter.SelectedItem.Nic.ifIndex -eq 7 -and
                 @($ui.Preview.Rows | Where-Object { $_.Cells[1].Value -like '*Bluetooth LAN*' }).Count -eq 1) 'Backup displays the primary adapter and excluded Bluetooth summary'
             $ui.BackupAdapter.SelectedIndex = 2
@@ -292,6 +341,64 @@ $timer.Add_Tick({
                 $ui.Links.Text -like '*Example-WiFi*' -and $ui.RestoreNotice.Text -like 'Wi-Fi 연결 확인*' -and -not $ui.WifiCopyId.Visible) 'Manual Wi-Fi file selection, employee copy and automatic status refresh complete'
             $ui.BackupSource = $null
             Initialize-AsanUiRestoreField
+            $ui.Tabs.SelectedIndex = 3
+            $ui.Ping.PerformClick()
+            return
+        }
+        if (-not $script:guiTest.Nc6InstallStarted) {
+            $script:guiTest.Nc6InstallStarted = $true
+            Assert-Gui ($ui.ActivationPassed -and $ui.NetClientButton.Enabled -and -not $ui.NetClientButton.Tag.Reason) 'Ping check pass enables the NetClient6 install and autofill button'
+            $ui.Tabs.SelectedIndex = 1
+            $ui.Lookup.Text = 'C249800H3'
+            Find-AsanUiRestoreMatch
+            $ui.NetClientButton.PerformClick()
+            return
+        }
+        if (-not $script:guiTest.Nc6SidePanelRetried) {
+            $script:guiTest.Nc6SidePanelRetried = $true
+            Assert-Gui ($script:guiTest.ManualNc6File -and $null -ne $ui.SidePanel -and $ui.SidePanel.Form.Visible) 'NetClient6 autofill opens non-modal side panel automatically'
+            $sideForm = $ui.SidePanel.Form
+            Test-GuiLayout $sideForm
+            if ($ui.LayoutScale -eq 1) {
+                Assert-Gui ($sideForm.Width -ge 320 -and $sideForm.Width -le 360) 'Side panel width stays within 320..360px at 100% DPI'
+            }
+            Assert-Gui ($ui.SidePanel.SummaryLabel.Text -eq '자동 입력 완료 3건 · 수동 확인/입력 필요 2건') 'Side panel summary shows AutoFilled and ManualRequired counts'
+            Assert-Gui ($ui.SidePanel.Slots[0].Badge.Text -eq '수동입력' -and
+                $ui.SidePanel.Slots[1].Badge.Text -eq '수동입력' -and
+                $ui.SidePanel.Slots[2].Badge.Text -eq '자동입력됨') 'ManualRequired fields are prioritized at the top above AutoFilled items'
+
+            $ui.SidePanel.Slots[0].CopyBtn.PerformClick()
+            Assert-Gui ($script:guiTest.LastCopied -eq $ui.SidePanel.Slots[0].ValueBox.Text) 'One-click copy works on side panel item'
+
+            $ui.SidePanel.TopToggle.Checked = $false
+            Assert-Gui (-not $sideForm.TopMost) 'TopMost toggle disables always-on-top'
+            $ui.SidePanel.TopToggle.Checked = $true
+            Assert-Gui $sideForm.TopMost 'TopMost toggle re-enables always-on-top'
+
+            $testArea = [Drawing.Rectangle]::new(0, 0, 1920, 1040)
+            $savedLoc = $ui.Form.Location
+            $ui.Form.Location = [Drawing.Point]::new(80, 60)
+            $dockRight = Show-AsanUiNetClientSidePanel -WorkingArea $testArea
+            Assert-Gui ([object]::ReferenceEquals($sideForm, $dockRight) -and $dockRight.Left -eq ($ui.Form.Right + 8)) 'Side panel reuses window and docks to the right (Main.Right + 8)'
+
+            $ui.Form.Location = [Drawing.Point]::new((1920 - $ui.Form.Width - 40), 60)
+            $dockLeft = Show-AsanUiNetClientSidePanel -WorkingArea $testArea
+            Assert-Gui ([object]::ReferenceEquals($sideForm, $dockLeft) -and $dockLeft.Left -eq ($ui.Form.Left - $dockLeft.Width - 8)) 'Side panel docks to the left (Main.Left - Panel.Width - 8) near right boundary'
+            $ui.Form.Location = $savedLoc
+            [void](Show-AsanUiNetClientSidePanel)
+
+            $ui.Register.PerformClick()
+            Assert-Gui ([object]::ReferenceEquals($sideForm, $ui.SidePanel.Form)) 'Alt+C helper button reuses the same unified side panel'
+            Save-GuiScreenshot $sideForm 'netclient6-sidepanel'
+
+            $ui.SidePanel.RetryButton.PerformClick()
+            return
+        }
+        if (-not $script:guiTest.Nc6SidePanelClosed) {
+            $script:guiTest.Nc6SidePanelClosed = $true
+            $closingRef = $ui.SidePanel.Form
+            $ui.SidePanel.CloseButton.PerformClick()
+            Assert-Gui ($closingRef.IsDisposed -and $null -eq $ui.SidePanel) 'Side panel Close button disposes the panel cleanly'
         }
         if ($script:guiTest.Restore) {
             $modal = @([Windows.Forms.Application]::OpenForms | Where-Object { $_.Owner -eq $ui.Form })[0]
@@ -305,17 +412,11 @@ $timer.Add_Tick({
                 $retry.PerformClick()
                 return
             }
-            if ($modal -and $modal.Text -match '넷클라') {
-                Test-GuiLayout $modal
-                Save-GuiScreenshot $modal 'netclient6-registration'
-                $card = $modal.Controls[0]
-                Assert-Gui ($card.GetControlFromPosition(1,1).Text -eq 'C269803D8' -and
-                    $card.GetControlFromPosition(1,2).Text -eq '90000001' -and
-                    $card.GetControlFromPosition(1,3).Text -eq '예시 상세 위치') 'Registration dialog shows the restored ID, employee number and location'
-                $modal.CancelButton.PerformClick()
-                return
-            }
             if (-not $script:guiTest.RebootPrompt) { return }
+            Assert-Gui ($ui.ActivationPassed -and $ui.NetClientButton.Enabled -and $null -ne $ui.SidePanel -and $ui.SidePanel.Form.Visible) 'Post-restore opens non-modal side panel without blocking completion and enables NetClient6 button'
+            $restoredSlots = @($ui.SidePanel.Slots | ForEach-Object { $_.ValueBox.Text })
+            Assert-Gui ($restoredSlots -contains 'C269803D8' -and $restoredSlots -contains '90000001' -and $restoredSlots -contains '예시 상세 위치') 'Restored side panel exposes new ID, employee number and detail location'
+            $script:guiTest.FinalSideForm = $ui.SidePanel.Form
             Assert-Gui (-not $ui.RebootRequested) 'Mock restoration reached reboot confirmation and declined'
             $src.Stop()
             $actualScale = $ui.LayoutScale
@@ -385,7 +486,7 @@ try {
     [void]$form.ShowDialog()
     if ($script:guiTest.Error) { throw $script:guiTest.Error }
     if ($script:AsanGui.StartupError) { throw $script:AsanGui.StartupError }
-    Assert-Gui ($script:guiTest.Finished -and $script:guiTest.Closed) 'ShowDialog returns after normal FormClosed'
+    Assert-Gui ($script:guiTest.Finished -and $script:guiTest.Closed -and $script:guiTest.FinalSideForm.IsDisposed) 'ShowDialog returns after normal FormClosed and disposes the side panel with the main form'
 } finally {
     $timer.Dispose()
     Close-AsanGui

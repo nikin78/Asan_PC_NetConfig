@@ -1,4 +1,4 @@
-﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These callbacks render UI or dispatch work from an interactive workflow with its own confirmation.', Scope='Function', Target='^(New-Asan(GuiWorker|UiDialog)|Set-AsanUi.*|Start-Asan(Ui.*|WinFormsHost)|Update-AsanUi.*|Stop-AsanUiRestoreStep)$')]
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These callbacks render UI or dispatch work from an interactive workflow with its own confirmation.', Scope='Function', Target='^(New-Asan(GuiWorker|UiDialog)|Set-AsanUi.*|Start-Asan(Ui.*|WinFormsHost)|Update-AsanUi.*|Stop-AsanUi(RestoreStep|NetClientSetup))$')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Application progress is displayed in the attached console.')]
 param()
 
@@ -48,6 +48,14 @@ function Get-AsanGuiDbState {
         ByIp = $script:AssetByIp
         Status = $script:DbStatusText
         Records = $script:AssetRecords
+    }
+}
+
+function Get-AsanGuiNetClientPlan {
+    param()
+    [pscustomobject]@{
+        Window    = Get-AsanNetClientWindow
+        Installer = Find-AsanNetClientInstaller
     }
 }
 
@@ -361,6 +369,8 @@ function Show-AsanUiMissingConfig {
 function Show-AsanUiError {
     param($Failure)
     $ui = $script:AsanGui
+    $ui.NetClientInstalling = $false
+    $ui.NetClientCancelState = $null
     if ($ui.RestoreJob -or $ui.WifiSetupJob) {
         $ui.RestoreJob = $ui.WifiSetupJob = $null
         $ui.WifiAuthenticating = $false
@@ -426,6 +436,19 @@ function Sync-AsanUiAction {
     Set-AsanUiButtonState $ui.Reset $(if ($restoreLock) { $restoreLock } elseif (-not $ui.Wired) { '유선 어댑터를 장착하고 새로고침하세요.' })
     Set-AsanUiButtonState $ui.Ping $(if ($restoreLock) { $restoreLock } elseif (-not ($ui.Wired -or $ui.Wifi)) { '물리 어댑터를 연결하고 새로고침하세요.' })
     Set-AsanUiButtonState $ui.Register $(if ($restoreLock) { $restoreLock } else { $notReady })
+    if ($ui.NetClientButton) {
+        $ncDisabled = if ($restoreLock) { $restoreLock } elseif (-not $ui.ActivationPassed) { '네트워크 개통 확인 후 활성화됩니다' }
+        Set-AsanUiButtonState $ui.NetClientButton $ncDisabled
+    }
+    if ($ui.NetClientCancel) {
+        $installing = [bool]$ui.NetClientInstalling
+        $ui.NetClientCancel.Visible = $installing
+        $ui.NetClientCancel.Enabled = $installing
+        $ui.Scan.Visible = -not $installing
+    }
+    if ($ui.SidePanel -and -not $ui.SidePanel.Form.IsDisposed) {
+        Set-AsanUiButtonState $ui.SidePanel.RetryButton $(if ($restoreLock) { $restoreLock } else { $notReady })
+    }
     $ui.BackupFiles.Enabled = -not ($restoreLock -or $notReady)
     $ui.BackupCandidate.Enabled = -not $busy -and $ui.BackupCandidate.Items.Count -gt 0
     $ui.RestoreCandidate.Enabled = -not $restoreLock -and $ui.RestoreCandidate.Items.Count -gt 0
@@ -841,6 +864,7 @@ function Start-AsanUiBackupRead {
 function Initialize-AsanUiRestoreField {
     $ui = $script:AsanGui
     $data = if ($ui.BackupSource) { $ui.BackupSource.Data } else { $ui.Info }
+    $ui.NetClientResult = $null
     $ui.RestoreProgress = ''
     $ui.PreferredType = if ($data.ConnectionType -in 'WIFI', 'WIRED') { ([string]$data.ConnectionType).ToUpperInvariant() }
         elseif ($data.OldAdapter -match '(?i)wi-?fi|wireless|wlan|무선') { 'WIFI' }
@@ -941,6 +965,7 @@ function Set-AsanUiTargetName {
         default { '' }
     }
     Sync-AsanUiAction
+    if ($ui.SidePanel -and -not $ui.SidePanel.Form.IsDisposed) { Update-AsanUiNetClientSidePanel }
 }
 
 function Update-AsanUiSearch {
@@ -1079,59 +1104,308 @@ function Show-AsanUiDecision {
     }
 }
 
-function Show-AsanUiRegistration {
+function Get-AsanUiNetClientContext {
     $ui = $script:AsanGui
-    if ($ui.Active) { return }
-    $data = if ($ui.BackupSource) { $ui.BackupSource.Data } else { $ui.NetClient }
-    $suggested = if ($ui.Info.PendingName) { $ui.Info.PendingName } else { $ui.Info.ComputerName }
-    $registration = if ($ui.Registration) { $ui.Registration }
-        else { [pscustomobject]@{ Name = $suggested; EmpId = $data.NetClientEmpId; DetailLocation = $data.NetClientDetailLoc } }
-    $dialog = New-AsanUiDialog '넷클라 등록 도우미' 190
-    $timers = [Collections.Generic.List[Windows.Forms.Timer]]::new()
-    try {
-        $card = New-AsanUiCard 3 @(28,37,37,37,37) @(112,-100,95)
-        $card.Margin = [Windows.Forms.Padding]::new(0)
-        $title = New-AsanUiLabel 'NetClient6 등록 값' -Bold
-        $card.Controls.Add($title,0,0)
-        $card.SetColumnSpan($title,3)
-        $labels = @('신규 관리번호','사번','세부위치')
-        $values = @($registration.Name,$registration.EmpId,$registration.DetailLocation)
-        for ($i = 0; $i -lt $labels.Count; $i++) {
-            $row = $i + 1
-            $card.Controls.Add((New-AsanUiLabel $labels[$i]),0,$row)
-            $field = New-AsanUiInput
-            $field.Text = [string]$values[$i]
-            $field.ReadOnly = [bool]($i -gt 0 -or $ui.Registration)
-            $card.Controls.Add($field,1,$row)
-            $copy = New-AsanUiButton '복사' {
-                param($control)
-                $value = $control.Tag.Field.Text.Trim()
-                if ($control.Tag.Normalize) { $value = $value.TrimEnd('_').ToUpperInvariant() }
-                Copy-AsanUiText $value $control
-            } Soft
-            $copy.Tag.Field = $field
-            $copy.Tag.Normalize = $i -eq 0
-            $field.Tag = $copy
-            $field.Add_TextChanged({
-                param($src)
-                Set-AsanUiButtonState $src.Tag $(if (-not $src.Text.Trim().TrimEnd('_')) { '복사할 등록 값이 없습니다.' })
-            })
-            Set-AsanUiButtonState $copy $(if (-not $field.Text.Trim().TrimEnd('_')) { '복사할 등록 값이 없습니다.' })
-            Add-AsanUiCopyFeedback $copy $timers
-            $card.Controls.Add($copy,2,$row)
+    $src = if ($ui.BackupSource -and $ui.BackupSource.Data) { $ui.BackupSource.Data }
+        elseif ($ui.Registration -and $ui.Registration.PSObject.Properties['SourceData'] -and $ui.Registration.SourceData) { $ui.Registration.SourceData }
+        else { $ui.NetClient }
+    $ncLive = $ui.NetClient
+    $rec = $ui.RestoreRecord
+
+    $fieldName = if ($ui.Fields.Name) { $ui.Fields.Name.Text.Trim().TrimEnd('_').ToUpperInvariant() } else { '' }
+    $assetId = if ($ui.Registration -and $ui.Registration.Name) { ([string]$ui.Registration.Name).Trim().TrimEnd('_').ToUpperInvariant() }
+        elseif ($fieldName -and $fieldName -match '^(?![0-9]+$)[A-Za-z0-9][A-Za-z0-9-]{0,14}$') { $fieldName }
+        elseif ($rec -and $rec.NewID) { ([string]$rec.NewID).Trim().TrimEnd('_').ToUpperInvariant() }
+        elseif ($ui.Info -and $ui.Info.PendingName) { ([string]$ui.Info.PendingName).Trim().TrimEnd('_').ToUpperInvariant() }
+        elseif ($ui.Info -and $ui.Info.ComputerName) { ([string]$ui.Info.ComputerName).Trim().TrimEnd('_').ToUpperInvariant() }
+        else { '' }
+
+    $empId = if ($src -and $src.NetClientEmpId) { [string]$src.NetClientEmpId }
+        elseif ($ui.Registration -and $ui.Registration.EmpId) { [string]$ui.Registration.EmpId }
+        elseif ($ncLive -and $ncLive.NetClientEmpId) { [string]$ncLive.NetClientEmpId }
+        else { '' }
+    $userName = if ($src -and $src.PSObject.Properties['NetClientUserName'] -and $src.NetClientUserName) { [string]$src.NetClientUserName }
+        elseif ($ncLive -and $ncLive.PSObject.Properties['NetClientUserName'] -and $ncLive.NetClientUserName) { [string]$ncLive.NetClientUserName }
+        else { '' }
+    $dept = if ($src -and $src.PSObject.Properties['NetClientDept'] -and $src.NetClientDept) { [string]$src.NetClientDept }
+        elseif ($rec -and $rec.Dept) { [string]$rec.Dept }
+        elseif ($ncLive -and $ncLive.PSObject.Properties['NetClientDept'] -and $ncLive.NetClientDept) { [string]$ncLive.NetClientDept }
+        else { '' }
+    $userDept = if ($src -and $src.PSObject.Properties['NetClientUserDept'] -and $src.NetClientUserDept) { [string]$src.NetClientUserDept }
+        elseif ($src -and $src.PSObject.Properties['NetClientDept'] -and $src.NetClientDept) { [string]$src.NetClientDept }
+        elseif ($ncLive -and $ncLive.PSObject.Properties['NetClientUserDept'] -and $ncLive.NetClientUserDept) { [string]$ncLive.NetClientUserDept }
+        else { '' }
+    $location = if ($src -and $src.PSObject.Properties['NetClientLocation'] -and $src.NetClientLocation) { [string]$src.NetClientLocation }
+        elseif ($rec -and $rec.Location) { [string]$rec.Location }
+        elseif ($ncLive -and $ncLive.PSObject.Properties['NetClientLocation'] -and $ncLive.NetClientLocation) { [string]$ncLive.NetClientLocation }
+        else { '' }
+    $detailLoc = if ($src -and $src.NetClientDetailLoc) { [string]$src.NetClientDetailLoc }
+        elseif ($ui.Registration -and $ui.Registration.DetailLocation) { [string]$ui.Registration.DetailLocation }
+        elseif ($ncLive -and $ncLive.NetClientDetailLoc) { [string]$ncLive.NetClientDetailLoc }
+        else { '' }
+    $equipId = if ($src -and $src.PSObject.Properties['NetClientEquipId'] -and $src.NetClientEquipId) { [string]$src.NetClientEquipId }
+        elseif ($ncLive -and $ncLive.PSObject.Properties['NetClientEquipId'] -and $ncLive.NetClientEquipId) { [string]$ncLive.NetClientEquipId }
+        else { '' }
+
+    $ipVal = if ($ui.Fields.Ip -and (Test-ValidIPv4 $ui.Fields.Ip.Text) -and $ui.Fields.Ip.Text.Trim() -ne '0.0.0.0') { $ui.Fields.Ip.Text.Trim() }
+        elseif ($src -and $src.PSObject.Properties['IPAddress'] -and $src.IPAddress -and $src.IPAddress -ne '0.0.0.0') { [string]$src.IPAddress }
+        elseif ($ui.Info -and $ui.Info.IPAddress -and $ui.Info.IPAddress -ne '0.0.0.0') { [string]$ui.Info.IPAddress }
+        else { '' }
+    $gwVal = if ($ui.Fields.Gateway -and (Test-ValidIPv4 $ui.Fields.Gateway.Text) -and $ui.Fields.Gateway.Text.Trim() -ne '0.0.0.0') { $ui.Fields.Gateway.Text.Trim() }
+        elseif ($src -and $src.PSObject.Properties['Gateway'] -and $src.Gateway -and $src.Gateway -ne '0.0.0.0') { [string]$src.Gateway }
+        elseif ($ui.Info -and $ui.Info.Gateway -and $ui.Info.Gateway -ne '0.0.0.0') { [string]$ui.Info.Gateway }
+        else { '' }
+    $dnsVal = if ($FixedDnsPrimary -and $FixedDnsSecond) { "$FixedDnsPrimary, $FixedDnsSecond" }
+        elseif ($FixedDnsPrimary) { $FixedDnsPrimary }
+        else { '' }
+    $netRefParts = @($ipVal, $gwVal, $dnsVal) | Where-Object { $_ }
+    $netRef = $netRefParts -join ' / '
+
+    $items = @(
+        [pscustomobject]@{ Order = 0; Id = 1070; Label = '신규 관리번호 1070'; Value = $assetId.Trim();   Normalize = $true;  IsRef = $false }
+        [pscustomobject]@{ Order = 1; Id = 1050; Label = '사번 1050';          Value = $empId.Trim();     Normalize = $false; IsRef = $false }
+        [pscustomobject]@{ Order = 2; Id = 1051; Label = '사용자명 1051';      Value = $userName.Trim();  Normalize = $false; IsRef = $false }
+        [pscustomobject]@{ Order = 3; Id = 1085; Label = '사용부서 1085';      Value = $dept.Trim();      Normalize = $false; IsRef = $false }
+        [pscustomobject]@{ Order = 4; Id = 1053; Label = '부서명 1053';        Value = $userDept.Trim();  Normalize = $false; IsRef = $false }
+        [pscustomobject]@{ Order = 5; Id = 1087; Label = '설치장소 1087';      Value = $location.Trim();  Normalize = $false; IsRef = $false }
+        [pscustomobject]@{ Order = 6; Id = 1089; Label = '세부위치 1089';      Value = $detailLoc.Trim(); Normalize = $false; IsRef = $false }
+        [pscustomobject]@{ Order = 7; Id = 1063; Label = '장비번호 1063';      Value = $equipId.Trim();   Normalize = $false; IsRef = $false }
+        [pscustomobject]@{ Order = 8; Id = 0;    Label = 'IP · GW · DNS 참고'; Value = $netRef.Trim();    Normalize = $false; IsRef = $true  }
+    )
+
+    $fieldMap = @{}
+    foreach ($item in $items) {
+        if (-not $item.IsRef -and $item.Value) {
+            $fieldMap[[int]$item.Id] = $item.Value
         }
-        $close = New-AsanUiButton '닫기' {}
-        $close.DialogResult = 'OK'
-        $dialog.CancelButton = $close
-        $card.Controls.Add($close,2,4)
-        $dialog.Controls.Add($card)
-        Register-AsanUiDisabledTip $dialog
-        $dialog.ResumeLayout($true)
-        [void]$dialog.ShowDialog($ui.Form)
-    } finally {
-        foreach ($timer in $timers) { $timer.Dispose() }
-        $dialog.Dispose()
     }
+
+    [pscustomobject]@{
+        Items    = $items
+        FieldMap = $fieldMap
+    }
+}
+
+function Update-AsanUiNetClientSidePanel {
+    $ui = $script:AsanGui
+    if (-not $ui -or -not $ui.SidePanel -or $ui.SidePanel.Form.IsDisposed) { return }
+    $panel = $ui.SidePanel
+    $t = $ui.Theme
+    $ctx = Get-AsanUiNetClientContext
+    $result = $ui.NetClientResult
+
+    $autoCount = 0
+    $manualCount = 0
+    $enriched = @(foreach ($item in $ctx.Items) {
+        $hasValue = -not [string]::IsNullOrWhiteSpace($item.Value)
+        $isAuto = $false
+        if (-not $item.IsRef -and $hasValue -and $result -and $result.AutoFilled -and $result.AutoFilled.ContainsKey([int]$item.Id)) {
+            if ([string]$result.AutoFilled[[int]$item.Id] -ceq $item.Value) { $isAuto = $true }
+        }
+        $state = if ($item.IsRef) { 'Reference' }
+            elseif ($isAuto) { 'AutoFilled' }
+            elseif ($hasValue) { 'ManualRequired' }
+            else { 'Empty' }
+        if ($state -eq 'AutoFilled') { $autoCount++ }
+        elseif ($state -eq 'ManualRequired') { $manualCount++ }
+
+        $sortGroup = switch ($state) {
+            'ManualRequired' { 0 }
+            'AutoFilled'     { 1 }
+            'Empty'          { 2 }
+            default          { 3 }
+        }
+        [pscustomobject]@{
+            SortGroup = $sortGroup
+            Order     = $item.Order
+            Id        = $item.Id
+            Label     = $item.Label
+            Value     = $item.Value
+            Normalize = $item.Normalize
+            IsRef     = $item.IsRef
+            State     = $state
+        }
+    })
+
+    $sorted = @($enriched | Sort-Object SortGroup, Order)
+    $panel.SummaryLabel.Text = "자동 입력 완료 $($autoCount)건 · 수동 확인/입력 필요 $($manualCount)건"
+    $ui.Tooltip.SetToolTip($panel.SummaryLabel, $panel.SummaryLabel.Text)
+    if ($manualCount -gt 0) {
+        $panel.SummaryBar.BackColor = $t.WarnBg
+        $panel.SummaryStripe.BackColor = $t.Orange
+        $panel.SummaryLabel.ForeColor = $t.WarnInk
+    } else {
+        $panel.SummaryBar.BackColor = $t.GoodBg
+        $panel.SummaryStripe.BackColor = $t.Primary
+        $panel.SummaryLabel.ForeColor = $t.Deep
+    }
+
+    for ($i = 0; $i -lt $panel.Slots.Count; $i++) {
+        $slot = $panel.Slots[$i]
+        $entry = $sorted[$i]
+        $slot.Caption.Text = $entry.Label
+        $slot.CopyBtn.Tag.Normalize = [bool]$entry.Normalize
+        $slot.ValueBox.ReadOnly = [bool]($entry.Id -ne 1070 -or $ui.Registration)
+        if ($slot.ValueBox.Text -cne $entry.Value) {
+            $slot.ValueBox.Text = $entry.Value
+        }
+        $ui.Tooltip.SetToolTip($slot.ValueBox, $(if ($entry.Value) { $entry.Value } else { '백업 또는 입력된 값이 없습니다.' }))
+
+        $emptyVal = -not $entry.Value.Trim().TrimEnd('_')
+        Set-AsanUiButtonState $slot.CopyBtn $(if ($emptyVal) { '복사할 등록 값이 없습니다.' })
+
+        if ($entry.State -eq 'AutoFilled') {
+            $slot.Badge.Text = '자동입력됨'
+            $slot.Badge.BackColor = $t.GoodBg
+            $slot.Badge.ForeColor = $t.Deep
+            $slot.Stripe.BackColor = $t.Primary
+            $slot.Inner.BackColor = $t.White
+            $slot.Card.BackColor = $t.White
+        } elseif ($entry.State -eq 'ManualRequired') {
+            $slot.Badge.Text = '수동입력'
+            $slot.Badge.BackColor = $t.WarnBg
+            $slot.Badge.ForeColor = $t.WarnInk
+            $slot.Stripe.BackColor = $t.Orange
+            $slot.Inner.BackColor = $t.White
+            $slot.Card.BackColor = $t.White
+        } elseif ($entry.State -eq 'Reference') {
+            $slot.Badge.Text = '수동입력'
+            $slot.Badge.BackColor = $t.InfoBg
+            $slot.Badge.ForeColor = $t.InfoInk
+            $slot.Stripe.BackColor = $t.GoodBorder
+            $slot.Inner.BackColor = $t.White
+            $slot.Card.BackColor = $t.White
+        } else {
+            $slot.Badge.Text = '수동입력'
+            $slot.Badge.BackColor = $t.Disabled
+            $slot.Badge.ForeColor = $t.Muted
+            $slot.Stripe.BackColor = $t.Border
+            $slot.Inner.BackColor = $t.Alternate
+            $slot.Card.BackColor = $t.Alternate
+        }
+    }
+    Sync-AsanUiAction
+}
+
+function Show-AsanUiNetClientSidePanel {
+    param([Drawing.Rectangle]$WorkingArea = [Drawing.Rectangle]::Empty)
+    $ui = $script:AsanGui
+    if (-not $ui -or $ui.Form.IsDisposed) { return $null }
+    if (-not $ui.SidePanel -or $ui.SidePanel.Form.IsDisposed) {
+        $ui.SidePanel = New-AsanUiNetClientSidePanel
+    }
+    Update-AsanUiNetClientSidePanel
+    Set-AsanUiSidePanelBounds -SideForm $ui.SidePanel.Form -WorkingArea $WorkingArea
+    if (-not $ui.SidePanel.Form.Visible) {
+        $ui.SidePanel.Form.Show()
+    } else {
+        if ($ui.SidePanel.Form.WindowState -eq 'Minimized') { $ui.SidePanel.Form.WindowState = 'Normal' }
+        $ui.SidePanel.Form.BringToFront()
+    }
+    return $ui.SidePanel.Form
+}
+
+function Show-AsanUiRegistration {
+    [void](Show-AsanUiNetClientSidePanel)
+}
+
+function Select-AsanUiNetClientInstaller {
+    @(Select-AsanUiFile 'NetClient6 설치 파일 선택' 'NetClient6 설치 파일 (n6iclient*.exe)|n6iclient*.exe|실행 파일 (*.exe)|*.exe')[0]
+}
+
+function Confirm-AsanUiNetClientExisting {
+    param([bool]$IsRunning)
+    $message = if ($IsRunning) {
+        '이미 NetClient6가 실행 중입니다. 재설치하지 않고 바로 자동 입력으로 이어갈까요?'
+    } else {
+        '이 PC에 이미 NetClient6가 설치되어 있습니다. 창을 실행해 바로 자동 입력으로 이어갈까요?'
+    }
+    $options = [ordered]@{ Cancel = '취소'; Retry = '재설치 후 자동입력'; Yes = '바로 자동입력' }
+    Show-AsanUiDecision 'NetClient6 감지' $message $options
+}
+
+function Start-AsanUiNetClientSetup {
+    $ui = $script:AsanGui
+    if ($ui.Active -or $ui.RestoreJob -or -not $ui.ActivationPassed) { return }
+    Start-AsanUiTask 'NetClient6 상태 및 설치 파일을 확인하는 중입니다.' 'Get-AsanGuiNetClientPlan' @{} {
+        param($plan)
+        $ui = $script:AsanGui
+        $skipInstall = $false
+        if ($plan.Window.IsRunning -or $plan.Window.InstalledExe) {
+            $choice = Confirm-AsanUiNetClientExisting -IsRunning:([bool]$plan.Window.IsRunning)
+            if ($choice -eq 'Cancel') {
+                Set-AsanUiStatus 'NetClient6 작업을 취소했습니다.' -Log
+                return
+            }
+            if ($choice -eq 'Yes') { $skipInstall = $true }
+        }
+        if ($skipInstall) {
+            Start-AsanUiNetClientAutofill
+            return
+        }
+        $installer = $plan.Installer
+        if (-not $installer) { $installer = Select-AsanUiNetClientInstaller }
+        if (-not $installer) {
+            Set-AsanUiStatus 'NetClient6 설치 파일을 선택하지 않았습니다.' -Log
+            return
+        }
+        Start-AsanUiNetClientAutofill -InstallerPath $installer
+    }
+}
+
+function Start-AsanUiNetClientAutofill {
+    param([string]$InstallerPath = '')
+    $ui = $script:AsanGui
+    if ($ui.Active -or $ui.RestoreJob) { return }
+    $ctx = Get-AsanUiNetClientContext
+    $skipInstall = -not [bool]$InstallerPath
+    $cancelState = [hashtable]::Synchronized(@{ Cancelled = $false })
+    $ui.NetClientCancelState = $cancelState
+    $ui.NetClientInstalling = $true
+    $title = if ($skipInstall) {
+        'NetClient6 창을 확인하고 등록 정보를 자동 입력하는 중입니다.'
+    } else {
+        'NetClient6 설치 완료 및 창 출현을 기다리는 중입니다.'
+    }
+    Start-AsanUiTask $title 'Invoke-AsanNetClientInstallAndAutofill' @{
+        InstallerPath  = $InstallerPath
+        SkipInstall    = $skipInstall
+        FieldValues    = $ctx.FieldMap
+        TimeoutSeconds = 90
+        CancelState    = $cancelState
+    } {
+        param($result)
+        Complete-AsanUiNetClientAutofill $result
+    }
+}
+
+function Stop-AsanUiNetClientSetup {
+    $ui = $script:AsanGui
+    if ($ui.NetClientCancelState) {
+        $ui.NetClientCancelState['Cancelled'] = $true
+        Set-AsanUiStatus 'NetClient6 자동입력 대기를 취소하는 중입니다.' -Tone Working -Log
+    }
+}
+
+function Complete-AsanUiNetClientAutofill {
+    param($Result)
+    $ui = $script:AsanGui
+    $ui.NetClientInstalling = $false
+    $ui.NetClientCancelState = $null
+    $ui.NetClientResult = $Result
+    switch ($Result.Status) {
+        'Completed' {
+            Set-AsanUiStatus "NetClient6 자동 입력 완료 $($Result.AutoFilled.Count)건 · 수동 확인 $($Result.ManualRequired.Count)건" -Log
+        }
+        'Cancelled' {
+            Set-AsanUiStatus 'NetClient6 자동입력 대기를 취소했습니다. 보조 창에서 값을 복사할 수 있습니다.' -Log
+        }
+        default {
+            Set-AsanUiStatus 'NetClient6 창을 확인하지 못했습니다. 보조 창에서 복사하거나 다시 시도해 주세요.' -Tone Error -Log
+        }
+    }
+    Sync-AsanUiAction
+    [void](Show-AsanUiNetClientSidePanel)
 }
 
 function Select-AsanUiWifiInstaller {
@@ -1216,6 +1490,8 @@ function Start-AsanUiRestore {
     if (-not (Confirm-AsanUi '설정 적용 확인' $details)) { return }
     if ($f.Name.Text.Trim().EndsWith('_')) { Add-AsanUiLog "관리번호의 끝자리 _ 제거 · $name" }
     $f.Name.Text = $name
+    $ui.ActivationPassed = $false
+    $ui.NetClientResult = $null
     $ui.RestoreJob = @{
         Name = $name; Group = $group; IP = $ip; Gateway = $gw; Type = $adapter.Type
         Index = [int]$adapter.Nic.ifIndex; Guid = $adapter.Nic.InterfaceGuid
@@ -1296,6 +1572,8 @@ function Start-AsanUiIPv4 {
     Start-AsanUiTask $ui.RestoreProgress 'Invoke-AsanGuiIPv4' @{ Job = $ui.RestoreJob; AllowDisconnected = $AllowDisconnected } {
         param($result)
         if ($result.Gate) { Resolve-AsanUiLinkGate $result.Gate; return }
+        $script:AsanGui.ActivationPassed = [bool]$result.Passed
+        Sync-AsanUiAction
         if ($result.Passed) { Start-AsanUiIdentity; return }
         Show-AsanUiActivationResult $result -Restore
     }
@@ -1313,6 +1591,8 @@ function Start-AsanUiMaintenance {
     $title = if ($Reset) { '유선 어댑터를 리셋하고 Ping을 확인하는 중입니다.' } else { '게이트웨이, DNS, 백업 서버 Ping을 확인하는 중입니다.' }
     Start-AsanUiTask $title 'Invoke-AsanGuiActivation' @{ Reset = $Reset } {
         param($result)
+        $script:AsanGui.ActivationPassed = [bool]$result.Passed
+        Sync-AsanUiAction
         if ($result.Passed) { Set-AsanUiStatus '개통 Ping 점검 완료 · 게이트웨이, DNS, 백업 서버 응답 확인' -Log }
         else { Show-AsanUiActivationResult $result }
     }
@@ -1348,6 +1628,8 @@ function Show-AsanUiActivationResult {
     if ($choice -eq 'Retry') {
         Start-AsanUiTask '어댑터 상태 및 개통 Ping을 다시 확인하는 중입니다.' 'Invoke-AsanGuiActivation' @{ Job = $job; Reset = $wired } {
             param($checked)
+            $script:AsanGui.ActivationPassed = [bool]$checked.Passed
+            Sync-AsanUiAction
             if (-not $checked.Passed) { Show-AsanUiActivationResult $checked -Restore:([bool]$script:AsanGui.RestoreJob); return }
             if ($script:AsanGui.RestoreJob) { Start-AsanUiIdentity }
             else { Set-AsanUiStatus '개통 Ping 재검증 완료' -Log }
@@ -1374,15 +1656,21 @@ function Start-AsanUiIdentity {
                 $reboot = (Confirm-AsanUi '수동 설정 확인' '시스템 속성에서 변경을 저장했나요?') -or $reboot
             }
         }
-        $ui.Registration = [pscustomobject]@{ Name = $job.Name; EmpId = $job.Data.NetClientEmpId; DetailLocation = $job.Data.NetClientDetailLoc }
+        $ui.Registration = [pscustomobject]@{
+            Name           = $job.Name
+            EmpId          = $job.Data.NetClientEmpId
+            DetailLocation = $job.Data.NetClientDetailLoc
+            SourceData     = $job.Data
+        }
         $ui.PendingCompletion = @{ Reboot = $reboot }
         $ui.RestoreProgress = if ($result.ManualRequired) { '시스템 속성에서 이름과 작업그룹을 확인하세요.' }
             else { 'IPv4·작업그룹 적용 및 컴퓨터 이름 예약 확인 완료' }
         if ($reboot -and -not $result.ManualRequired) {
             $ui.Computer.Text = "$($ui.Info.ComputerName)   → $($job.Name) 예약  ·  $($job.Group)"
         }
+        Sync-AsanUiAction
         Set-AsanUiStatus $ui.RestoreProgress -Log
-        Show-AsanUiRegistration
+        [void](Show-AsanUiNetClientSidePanel)
         if (-not $result.ManualRequired -and $job.File -and $job.File.Name -like 'AsanNetBackup_*.json' -and
             (Confirm-AsanUi '임시 백업 정리' "복원에 사용한 이 PC의 백업 파일을 삭제할까요?$([Environment]::NewLine)$($job.File.FullName)")) {
             Start-AsanUiTask '복원에 사용한 로컬 백업 파일을 정리하는 중입니다.' 'Remove-AsanBackupJsonFile' @{ File = $job.File } {

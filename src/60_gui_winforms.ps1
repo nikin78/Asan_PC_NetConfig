@@ -1,4 +1,4 @@
-﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These functions construct or update in-memory WinForms controls.', Scope='Function', Target='^(New-Asan(Ui.*|GuiForm)|Set-AsanUi(ButtonState|ControlScale))$')]
+﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These functions construct or update in-memory WinForms controls.', Scope='Function', Target='^(New-Asan(Ui.*|GuiForm)|Set-AsanUi(ButtonState|ControlScale|SidePanelBounds))$')]
 param()
 
 function Initialize-AsanWinFormsHost {
@@ -132,7 +132,8 @@ function Set-AsanUiButtonState {
     $Button.Tag.Reason = $DisabledReason
     $Button.Enabled = -not $DisabledReason
     $Button.Font = if ($Button.Enabled) { $script:AsanGui.FontBold } else { $script:AsanGui.FontBody }
-    $script:AsanGui.Tooltip.SetToolTip($Button, $Button.Tag.Hint)
+    $tipText = if ($DisabledReason) { $DisabledReason } else { $Button.Tag.Hint }
+    $script:AsanGui.Tooltip.SetToolTip($Button, $tipText)
     $Button.Invalidate()
 }
 
@@ -515,7 +516,7 @@ function Add-AsanUiBackupTab {
 function Add-AsanUiRestoreTab {
     $ui = $script:AsanGui
     $page = Add-AsanUiTab '2. 새 PC 복원 및 수정'
-    $body = New-AsanUiTable 2 @(-100) @(-51,-49)
+    $body = New-AsanUiTable 2 @(-100) @(-48,-52)
     $source = New-AsanUiCard 2 @(28,34,28,34,27,34,-100,36) @(-100,112)
     $source.Controls.Add((New-AsanUiStepHeading '1단계' '복원 원본 및 자산 확인'),0,0)
     $source.SetColumnSpan($source.GetControlFromPosition(0,0),2)
@@ -604,8 +605,16 @@ function Add-AsanUiRestoreTab {
     $buttons = New-AsanUiFlow -Right
     $buttons.Padding = [Windows.Forms.Padding]::new(0, 3, 0, 0)
     $ui.Apply = New-AsanUiButton '설정 적용' { Start-AsanUiRestore } Primary
+    $ui.NetClientButton = New-AsanUiButton '넷클라 설치 · 자동입력' { Start-AsanUiNetClientSetup } Soft '네트워크 개통 확인 후 NetClient6를 설치하고 자동 입력합니다.'
+    $ui.NetClientCancel = New-AsanUiButton '대기 취소' { Stop-AsanUiNetClientSetup } Orange 'NetClient6 창 대기 및 자동 입력을 취소합니다.'
+    $ui.NetClientCancel.Visible = $false
     $ui.Scan = New-AsanUiButton '어댑터 재탐색' { Start-AsanUiRefresh } Secondary 'Alt+R'
+    foreach ($actionButton in $ui.Apply, $ui.NetClientButton, $ui.NetClientCancel, $ui.Scan) {
+        $actionButton.Padding = [Windows.Forms.Padding]::new(10, 0, 10, 0)
+    }
     $buttons.Controls.Add($ui.Apply)
+    $buttons.Controls.Add($ui.NetClientButton)
+    $buttons.Controls.Add($ui.NetClientCancel)
     $buttons.Controls.Add($ui.Scan)
     $target.Controls.Add($buttons,0,9)
     $target.SetColumnSpan($buttons,2)
@@ -681,7 +690,7 @@ function Add-AsanUiToolsTab {
     $network.Controls.Add((New-AsanUiLabel '게이트웨이, DNS, 백업 서버의 Ping을 확인합니다.'),0,1)
     $row = New-AsanUiFlow
     $ui.Reset = New-AsanUiButton '유선 리셋 및 개통 점검' { Start-AsanUiMaintenance -Reset } Orange 'Alt+B'
-    $ui.Ping = New-AsanUiButton 'Ping 점검' { Start-AsanUiMaintenance }
+    $ui.Ping = New-AsanUiButton '개통 점검(Ping)' { Start-AsanUiMaintenance } Secondary '게이트웨이, DNS, 백업 서버 응답을 확인합니다.'
     $row.Controls.AddRange(@($ui.Reset,$ui.Ping))
     $network.Controls.Add($row,0,2)
     $network.Controls.Add((New-AsanUiLabel 'Windows 설정' -Bold),0,3)
@@ -694,9 +703,9 @@ function Add-AsanUiToolsTab {
     $help = New-AsanUiCard 1 @(34,37,35,38,-100) @(-100)
     $help.Margin = [Windows.Forms.Padding]::new(0)
     $help.Controls.Add((New-AsanUiLabel '등록 및 작업 기록' -Bold),0,0)
-    $help.Controls.Add((New-AsanUiLabel '신규 관리번호, 사번, 세부위치를 복사합니다.'),0,1)
+    $help.Controls.Add((New-AsanUiLabel '신규 관리번호, 사번, 부서, 위치를 확인·복사합니다.'),0,1)
     $row = New-AsanUiFlow
-    $ui.Register = New-AsanUiButton '넷클라 등록 도우미' { Show-AsanUiRegistration } Soft 'Alt+C'
+    $ui.Register = New-AsanUiButton '넷클라 등록 도우미' { [void](Show-AsanUiNetClientSidePanel) } Soft 'Alt+C'
     $row.Controls.Add($ui.Register)
     $help.Controls.Add($row,0,2)
     $row = New-AsanUiFlow
@@ -725,6 +734,7 @@ function New-AsanGuiForm {
         FilterTimer = [Windows.Forms.Timer]::new()
         Records = @()
         AutoGateway = $true
+        ActivationPassed = $false
         LayoutScale = 1
     }
     $script:AsanGui = $ui
@@ -798,6 +808,7 @@ function New-AsanGuiForm {
             if ($src -eq $script:AsanGui.Form) {
                 $script:AsanGui.TaskTimer.Stop()
                 $script:AsanGui.FilterTimer.Stop()
+                Close-AsanUiNetClientSidePanel
             }
         })
         Register-AsanUiDisabledTip $form
@@ -812,9 +823,256 @@ function New-AsanGuiForm {
     }
 }
 
+function Get-AsanUiSidePanelLocation {
+    param(
+        [Drawing.Rectangle]$MainBounds,
+        [Drawing.Size]$PanelSize,
+        [Drawing.Rectangle]$WorkingArea
+    )
+    $gap = 8
+    $rightX = $MainBounds.Right + $gap
+    $leftX = $MainBounds.Left - $PanelSize.Width - $gap
+    $x = if (($rightX + $PanelSize.Width) -le $WorkingArea.Right) {
+        $rightX
+    } elseif ($leftX -ge $WorkingArea.Left) {
+        $leftX
+    } else {
+        [Math]::Max($WorkingArea.Left, $WorkingArea.Right - $PanelSize.Width)
+    }
+    $maxY = [Math]::Max($WorkingArea.Top, $WorkingArea.Bottom - $PanelSize.Height)
+    $y = [Math]::Max($WorkingArea.Top, [Math]::Min($MainBounds.Top, $maxY))
+    return [Drawing.Point]::new([int]$x, [int]$y)
+}
+
+function Set-AsanUiSidePanelBounds {
+    param($SideForm, [Drawing.Rectangle]$WorkingArea = [Drawing.Rectangle]::Empty)
+    $ui = $script:AsanGui
+    if (-not $ui -or -not $SideForm -or $SideForm.IsDisposed) { return }
+    $area = if ($WorkingArea.Width -gt 0 -and $WorkingArea.Height -gt 0) {
+        $WorkingArea
+    } else {
+        ([Windows.Forms.Screen]::FromControl($ui.Form)).WorkingArea
+    }
+    $SideForm.Location = Get-AsanUiSidePanelLocation -MainBounds $ui.Form.Bounds -PanelSize $SideForm.Size -WorkingArea $area
+}
+
+function New-AsanUiNetClientSidePanel {
+    $ui = $script:AsanGui
+    $t = $ui.Theme
+    $side = [Windows.Forms.Form]::new()
+    $timers = [Collections.Generic.List[Windows.Forms.Timer]]::new()
+    $slots = [Collections.Generic.List[hashtable]]::new()
+
+    $side.SuspendLayout()
+    $side.Text = '넷클라 등록 도우미'
+    $side.StartPosition = 'Manual'
+    $side.FormBorderStyle = 'FixedSingle'
+    $side.MaximizeBox = $false
+    $side.MinimizeBox = $false
+    $side.ControlBox = $true
+    $side.ShowInTaskbar = $false
+    $side.TopMost = $true
+    $side.KeyPreview = $true
+    $side.Font = $ui.FontBody
+    $side.BackColor = $t.Canvas
+    $side.ForeColor = $t.Ink
+    $side.AutoScaleDimensions = [Drawing.SizeF]::new(96, 96)
+    $side.AutoScaleMode = 'Dpi'
+    $side.ClientSize = [Drawing.Size]::new(332, 558)
+
+    $root = New-AsanUiTable 1 @(38, 2, 36, -100, 42) @(-100)
+    $side.Controls.Add($root)
+
+    $header = New-AsanUiTable 2 @(38) @(-100, 78)
+    $header.BackColor = $t.Header
+    $header.Padding = [Windows.Forms.Padding]::new(12, 0, 8, 0)
+    $headTitle = New-AsanUiLabel '넷클라 보조 도우미' -Bold
+    $headTitle.ForeColor = $t.White
+    $topToggle = [Windows.Forms.CheckBox]::new()
+    $topToggle.Text = '항상 위'
+    $topToggle.Checked = $true
+    $topToggle.Dock = 'Fill'
+    $topToggle.Margin = [Windows.Forms.Padding]::new(0)
+    $topToggle.Font = $ui.FontSmallBold
+    $topToggle.ForeColor = $t.White
+    $topToggle.BackColor = $t.Header
+    $topToggle.CheckAlign = 'MiddleLeft'
+    $topToggle.TextAlign = 'MiddleLeft'
+    $topToggle.Add_CheckedChanged({
+        param($src)
+        if ($script:AsanGui -and $script:AsanGui.SidePanel -and -not $script:AsanGui.SidePanel.Form.IsDisposed) {
+            $script:AsanGui.SidePanel.Form.TopMost = $src.Checked
+        }
+    })
+    $header.Controls.Add($headTitle, 0, 0)
+    $header.Controls.Add($topToggle, 1, 0)
+    $root.Controls.Add($header, 0, 0)
+
+    $accentLine = [Windows.Forms.Panel]::new()
+    $accentLine.Dock = 'Fill'
+    $accentLine.Margin = [Windows.Forms.Padding]::new(0)
+    $accentLine.BackColor = $t.OrangeLine
+    $root.Controls.Add($accentLine, 0, 1)
+
+    $summaryBar = New-AsanUiTable 2 @(36) @(4, -100)
+    $summaryBar.BackColor = $t.WarnBg
+    $summaryStripe = [Windows.Forms.Panel]::new()
+    $summaryStripe.Dock = 'Fill'
+    $summaryStripe.Margin = [Windows.Forms.Padding]::new(0)
+    $summaryStripe.BackColor = $t.Orange
+    $summaryLabel = New-AsanUiLabel '자동 입력 완료 0건 · 수동 확인/입력 필요 0건' -Bold
+    $summaryLabel.Font = $ui.FontSmallBold
+    $summaryLabel.ForeColor = $t.WarnInk
+    $summaryLabel.Padding = [Windows.Forms.Padding]::new(10, 0, 8, 0)
+    $summaryBar.Controls.Add($summaryStripe, 0, 0)
+    $summaryBar.Controls.Add($summaryLabel, 1, 0)
+    $root.Controls.Add($summaryBar, 0, 2)
+
+    $listTable = New-AsanUiTable 1 @(47, 47, 47, 47, 47, 47, 47, 47, -100) @(-100)
+    $listTable.Padding = [Windows.Forms.Padding]::new(8, 6, 8, 4)
+    $listTable.BackColor = $t.Canvas
+
+    for ($i = 0; $i -lt 9; $i++) {
+        $rowCard = New-AsanUiTable 2 @(45) @(4, -100)
+        $rowCard.BackColor = $t.White
+        $rowCard.Margin = [Windows.Forms.Padding]::new(0, 0, 0, 2)
+        $stripe = [Windows.Forms.Panel]::new()
+        $stripe.Dock = 'Fill'
+        $stripe.Margin = [Windows.Forms.Padding]::new(0)
+        $stripe.BackColor = $t.Border
+
+        $inner = New-AsanUiTable 2 @(19, 26) @(-100, 68)
+        $inner.BackColor = $t.White
+        $inner.Padding = [Windows.Forms.Padding]::new(6, 0, 6, 0)
+
+        $caption = New-AsanUiLabel '' -Bold
+        $caption.Font = $ui.FontSmallBold
+        $badge = New-AsanUiLabel '수동입력' -Bold
+        $badge.Font = $ui.FontSmallBold
+        $badge.TextAlign = 'MiddleCenter'
+        $badge.Margin = [Windows.Forms.Padding]::new(2, 1, 0, 1)
+
+        $valueBox = [Windows.Forms.TextBox]::new()
+        $valueBox.Dock = 'Fill'
+        $valueBox.Margin = [Windows.Forms.Padding]::new(0, 2, 4, 1)
+        $valueBox.Font = $ui.FontSmall
+        $valueBox.ReadOnly = $true
+        $valueBox.BackColor = $t.White
+        $valueBox.ForeColor = $t.Ink
+
+        $copyBtn = New-AsanUiButton '복사' {
+            param($control)
+            $raw = $control.Tag.ValueBox.Text.Trim()
+            if ($control.Tag.Normalize) { $raw = $raw.TrimEnd('_').ToUpperInvariant() }
+            Copy-AsanUiText $raw $control
+        } Soft '해당 항목 값을 클립보드에 복사합니다.'
+        $copyBtn.AutoSize = $false
+        $copyBtn.Dock = 'Fill'
+        $copyBtn.Height = 23
+        $copyBtn.MinimumSize = [Drawing.Size]::new(0, 21)
+        $copyBtn.Margin = [Windows.Forms.Padding]::new(2, 1, 0, 1)
+        $copyBtn.Padding = [Windows.Forms.Padding]::new(2, 0, 2, 0)
+        $copyBtn.Font = $ui.FontSmallBold
+        $copyBtn.Tag.ValueBox = $valueBox
+        $copyBtn.Tag.Normalize = $false
+        $valueBox.Tag = $copyBtn
+        $valueBox.Add_TextChanged({
+            param($src)
+            if ($src.Tag) {
+                $empty = -not $src.Text.Trim().TrimEnd('_')
+                Set-AsanUiButtonState $src.Tag $(if ($empty) { '복사할 등록 값이 없습니다.' })
+            }
+        })
+        Add-AsanUiCopyFeedback $copyBtn $timers
+
+        $inner.Controls.Add($caption, 0, 0)
+        $inner.Controls.Add($badge, 1, 0)
+        $inner.Controls.Add($valueBox, 0, 1)
+        $inner.Controls.Add($copyBtn, 1, 1)
+        $rowCard.Controls.Add($stripe, 0, 0)
+        $rowCard.Controls.Add($inner, 1, 0)
+        $listTable.Controls.Add($rowCard, 0, $i)
+
+        $slots.Add(@{
+            Card     = $rowCard
+            Inner    = $inner
+            Stripe   = $stripe
+            Caption  = $caption
+            Badge    = $badge
+            ValueBox = $valueBox
+            CopyBtn  = $copyBtn
+        })
+    }
+    $root.Controls.Add($listTable, 0, 3)
+
+    $footer = New-AsanUiTable 2 @(42) @(-100, 82)
+    $footer.BackColor = $t.Meta
+    $footer.Padding = [Windows.Forms.Padding]::new(8, 0, 8, 0)
+    $leftFlow = New-AsanUiFlow
+    $leftFlow.Padding = [Windows.Forms.Padding]::new(0, 4, 0, 0)
+    $retryBtn = New-AsanUiButton '다시 자동입력 시도' { Start-AsanUiNetClientAutofill } Soft '실행 중인 NetClient6 창에 백업 정보를 다시 자동 입력합니다.'
+    $retryBtn.Padding = [Windows.Forms.Padding]::new(10, 0, 10, 0)
+    $leftFlow.Controls.Add($retryBtn)
+    $rightFlow = New-AsanUiFlow -Right
+    $rightFlow.Padding = [Windows.Forms.Padding]::new(0, 4, 0, 0)
+    $closeBtn = New-AsanUiButton '닫기' { Close-AsanUiNetClientSidePanel } Secondary
+    $closeBtn.Padding = [Windows.Forms.Padding]::new(10, 0, 10, 0)
+    $rightFlow.Controls.Add($closeBtn)
+    $footer.Controls.Add($leftFlow, 0, 0)
+    $footer.Controls.Add($rightFlow, 1, 0)
+    $root.Controls.Add($footer, 0, 4)
+
+    $side.CancelButton = $closeBtn
+    $side.Add_FormClosed({
+        if ($script:AsanGui -and $script:AsanGui.SidePanel -and $script:AsanGui.SidePanel.Form -eq $this) {
+            if ($script:AsanGui.HoverButton -and $script:AsanGui.HoverButton.FindForm() -eq $this) {
+                $script:AsanGui.HoverButton = $null
+            }
+            foreach ($timer in $script:AsanGui.SidePanel.Timers) { $timer.Stop(); $timer.Dispose() }
+            $script:AsanGui.SidePanel = $null
+        }
+    })
+    Register-AsanUiDisabledTip $side
+    $side.ResumeLayout($true)
+    if ($ui.LayoutScale -gt 1 -and $side.Width -lt [int](320 * $ui.LayoutScale)) {
+        $side.Scale([Drawing.SizeF]::new($ui.LayoutScale, $ui.LayoutScale))
+    }
+
+    return @{
+        Form          = $side
+        TopToggle     = $topToggle
+        SummaryBar    = $summaryBar
+        SummaryStripe = $summaryStripe
+        SummaryLabel  = $summaryLabel
+        Slots         = $slots
+        RetryButton   = $retryBtn
+        CloseButton   = $closeBtn
+        Timers        = $timers
+    }
+}
+
+function Close-AsanUiNetClientSidePanel {
+    $ui = $script:AsanGui
+    if (-not $ui -or -not $ui.SidePanel) { return }
+    $panel = $ui.SidePanel
+    $ui.SidePanel = $null
+    if ($ui.HoverButton -and -not $panel.Form.IsDisposed -and $ui.HoverButton.FindForm() -eq $panel.Form) {
+        $ui.HoverButton = $null
+    }
+    foreach ($timer in $panel.Timers) {
+        $timer.Stop()
+        $timer.Dispose()
+    }
+    if (-not $panel.Form.IsDisposed) {
+        $panel.Form.Close()
+        $panel.Form.Dispose()
+    }
+}
+
 function Close-AsanGui {
     $ui = $script:AsanGui
     if (-not $ui) { return }
+    Close-AsanUiNetClientSidePanel
     $ui.TaskTimer.Dispose()
     $ui.FilterTimer.Dispose()
     $ui.Tooltip.Dispose()
