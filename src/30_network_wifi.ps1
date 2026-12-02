@@ -13,13 +13,16 @@ function Test-IsExcludedAdapter {
     if ([string]$Nic.InterfaceDescription -match $ExcludedNicPattern) { return $true }
     if ([string]$Nic.PnPDeviceID -match '(?i)^BTH\\|^BTHENUM\\|^ROOT\\|^SWD\\') { return $true }
     if ([string]$Nic.MediaType -match '(?i)Bluetooth') { return $true }
+    if ($Nic.Virtual -or $Nic.HardwareInterface -eq $false) { return $true }
+    if ($Nic.DotNetAdapter -and [Net.NetworkInformation.NetworkInterfaceType]$Nic.InterfaceType -notin
+        'Ethernet', 'GigabitEthernet', 'FastEthernetFx', 'FastEthernetT', 'Ethernet3Megabit', 'Wireless80211') { return $true }
     return $false
 }
 
 function Get-AdapterConnectionType {
     param($Nic)
     if (-not $Nic) { return 'UNKNOWN' }
-    if ([string]$Nic.NdisPhysicalMedium -eq 'Native802_11' -or [int]$Nic.InterfaceType -eq 71 -or [string]$Nic.MediaType -match '(?i)802\.11') {
+    if ([string]$Nic.NdisPhysicalMedium -match 'Native[ _]?802[._ ]?11|^9$' -or [int]$Nic.InterfaceType -eq 71 -or [string]$Nic.MediaType -match '802\.11') {
         return 'WIFI'
     }
     if ([string]$Nic.Name -match '(?i)wi-?fi|wlan|무선' -or [string]$Nic.InterfaceDescription -match '(?i)wi-?fi|wireless|802\.11|wlan|무선') {
@@ -28,12 +31,14 @@ function Get-AdapterConnectionType {
     return 'WIRED'
 }
 
+function Get-AsanNetworkInterface {
+    try { [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() }
+    catch { Write-Verbose $_.Exception.Message }
+}
+
 function Get-AsanDotNetAdapter {
-    try {
-        $adapters = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
-    } catch { return }
-    foreach ($adapter in $adapters) {
-        if ($adapter.NetworkInterfaceType -notin @('Ethernet', 'GigabitEthernet', 'FastEthernetFx', 'FastEthernetT', 'Ethernet3Megabit', 'Wireless80211')) { continue }
+    param($Interfaces = @(Get-AsanNetworkInterface))
+    foreach ($adapter in $Interfaces) {
         try {
             $ipv4 = $adapter.GetIPProperties().GetIPv4Properties()
             if (-not $ipv4) { continue }
@@ -54,22 +59,27 @@ function Get-AsanDotNetAdapter {
 function Get-AsanNetAdapter {
     param([int]$InterfaceIndex)
     try {
-        $nic = Get-NetAdapter -InterfaceIndex $InterfaceIndex -ErrorAction Stop
-        if ($nic) { return $nic }
-    } catch { Write-Verbose $_.Exception.Message }
+        if (-not $script:AsanNetAdapterUnavailable) {
+            $nic = Get-NetAdapter -InterfaceIndex $InterfaceIndex -ErrorAction Stop
+            if ($nic) { return $nic }
+        }
+    } catch {
+        if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { $script:AsanNetAdapterUnavailable = $true }
+        Write-Verbose $_.Exception.Message
+    }
     return @(Get-AsanDotNetAdapter | Where-Object { $_.ifIndex -eq $InterfaceIndex })[0]
 }
 
 function Get-AsanDotNetIPv4 {
-    param($Nic)
+    param($Nic, $Interfaces = @(Get-AsanNetworkInterface))
     try {
         $guid = ([string]$Nic.InterfaceGuid).Trim('{}')
         if (-not $guid) { return }
-        $adapter = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
-            Where-Object { $_.Id.Trim('{}') -ieq $guid })[0]
+        $adapter = @($Interfaces | Where-Object { $_.Id.Trim('{}') -ieq $guid })[0]
         if ($adapter) {
             $properties = $adapter.GetIPProperties()
             $ipv4 = $properties.GetIPv4Properties()
+            $gateways = @($properties.GatewayAddresses.Address | Where-Object { $_.AddressFamily -eq 'InterNetwork' -and $_.ToString() -ne '0.0.0.0' } | ForEach-Object { $_.ToString() })
             return [pscustomobject]@{
                 IsDhcp = if ($ipv4) { $ipv4.IsDhcpEnabled } else { $null }
                 Addresses = @($properties.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | ForEach-Object {
@@ -79,69 +89,116 @@ function Get-AsanDotNetIPv4 {
                         SubnetMask = if ($_.IPv4Mask) { $_.IPv4Mask.ToString() } else { '' }
                     }
                 })
-                Gateway = @($properties.GatewayAddresses.Address | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.ToString() })[0]
+                Gateway = $gateways[0]
+                Gateways = $gateways
                 Dns = @($properties.DnsAddresses | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.ToString() })
             }
         }
     } catch { Write-Verbose $_.Exception.Message }
 }
 
+function Get-AsanActiveIPv4 {
+    param($Nic, $Interfaces = @(Get-AsanNetworkInterface))
+    $active = Get-AsanDotNetIPv4 -Nic $Nic -Interfaces $Interfaces
+    if ($active -and $null -ne $active.IsDhcp) { return $active }
+    if (-not $script:AsanNetTcpIpUnavailable) {
+        try {
+            $index = [int]$Nic.ifIndex
+            $ipInterface = Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
+            $config = Get-NetIPConfiguration -InterfaceIndex $index -ErrorAction Stop
+            if ($ipInterface -and $config) {
+                $gateways = @($config.IPv4DefaultGateway | ForEach-Object { $_.NextHop } | Where-Object { $_ })
+                return [pscustomobject]@{
+                    IsDhcp = ([string]$ipInterface.Dhcp -ieq 'Enabled')
+                    Addresses = @(Get-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop)
+                    Gateway = [string]$gateways[0]
+                    Gateways = $gateways
+                    Dns = @((Get-DnsClientServerAddress -InterfaceIndex $index -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses)
+                }
+            }
+        } catch {
+            if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { $script:AsanNetTcpIpUnavailable = $true }
+            Write-Verbose $_.Exception.Message
+        }
+    }
+    return $active
+}
+
+function Get-AsanAdapterInventory {
+    param([switch]$IncludeIPv4)
+    $raw = @()
+    $interfaces = @()
+    if (-not $script:AsanNetAdapterUnavailable) {
+        try { $raw = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop) }
+        catch { $script:AsanNetAdapterUnavailable = $true; Write-Verbose $_.Exception.Message }
+    }
+    if ($IncludeIPv4 -or -not $raw.Count) { $interfaces = @(Get-AsanNetworkInterface) }
+    if (-not $raw.Count) { $raw = @(Get-AsanDotNetAdapter -Interfaces $interfaces) }
+
+    $valid = [Collections.Generic.List[object]]::new()
+    $excluded = [ordered]@{ Bluetooth = @(); Virtual = @(); VPN = @(); Other = @() }
+    foreach ($nic in $raw) {
+        if ($nic.Status -match '^Not ?Present$') { continue }
+        if (-not (Test-IsExcludedAdapter $nic)) {
+            $valid.Add($nic)
+            continue
+        }
+        $description = "$($nic.Name) $($nic.InterfaceDescription) $($nic.NdisPhysicalMedium) $($nic.MediaType) $($nic.PnPDeviceID)"
+        $category = if ($description -match 'Bluetooth|블루투스|Personal Area Network|BTH') { 'Bluetooth' }
+            elseif ($description -match 'VPN|TAP|Wintun|WireGuard|AnyConnect|Fortinet|Pulse|Juniper|Check Point|WAN Miniport') { 'VPN' }
+            elseif ($nic.Virtual -or $nic.HardwareInterface -eq $false -or $description -match 'Virtual|vEthernet|VMware|Hyper-V|Wi-Fi Direct|Loopback|Teredo|ISATAP|6to4|Npcap') { 'Virtual' }
+            else { 'Other' }
+        $excluded[$category] += [string]$nic.Name
+    }
+    $devices = @($valid | Sort-Object @{ Expression = { $_.Status -ne 'Up' } },
+        @{ Expression = { (Get-AdapterConnectionType $_) -ne 'WIRED' } }, Name)
+    $active = @{}
+    if ($IncludeIPv4) {
+        foreach ($nic in $devices) {
+            $active[[int]$nic.ifIndex] = Get-AsanActiveIPv4 -Nic $nic -Interfaces $interfaces
+        }
+    }
+    [pscustomobject]@{
+        Devices = $devices
+        Active = $active
+        Excluded = [pscustomobject]@{
+            Bluetooth = [pscustomobject]@{ Count = $excluded.Bluetooth.Count; Names = $excluded.Bluetooth }
+            Virtual = [pscustomobject]@{ Count = $excluded.Virtual.Count; Names = $excluded.Virtual }
+            VPN = [pscustomobject]@{ Count = $excluded.VPN.Count; Names = $excluded.VPN }
+            Other = [pscustomobject]@{ Count = $excluded.Other.Count; Names = $excluded.Other }
+        }
+    }
+}
+
 function Get-ValidAsanAdapter {
     param([ValidateSet('ALL','WIRED','WIFI')][string]$TypeFilter = 'ALL')
-
-    $rawNics = @()
-    try {
-        $rawNics = @(Get-NetAdapter -Physical -ErrorAction Stop)
-        if ($rawNics.Count -eq 0) { $rawNics = @(Get-NetAdapter -ErrorAction Stop) }
-    } catch { Write-Verbose $_.Exception.Message }
-    if ($rawNics.Count -eq 0) { $rawNics = @(Get-AsanDotNetAdapter) }
-
-    $valid = @($rawNics | Where-Object { -not (Test-IsExcludedAdapter -Nic $_) })
-    if ($TypeFilter -ne 'ALL') {
-        $valid = @($valid | Where-Object { (Get-AdapterConnectionType -Nic $_) -eq $TypeFilter })
-    }
-
-    return @($valid | Sort-Object @{Expression={if ($_.Status -eq 'Up') {0} else {1}}}, @{Expression={if ((Get-AdapterConnectionType -Nic $_) -eq 'WIRED') {0} else {1}}}, Name)
+    $devices = (Get-AsanAdapterInventory).Devices
+    if ($TypeFilter -eq 'ALL') { return $devices }
+    $devices | Where-Object { (Get-AdapterConnectionType $_) -eq $TypeFilter }
 }
 
 function Get-TargetNetAdapter {
-    param([ValidateSet('AUTO','WIRED','WIFI')][string]$PreferredType = 'AUTO')
-
-    if ($PreferredType -eq 'WIFI') {
-        $wifiNics = @(Get-ValidAsanAdapter -TypeFilter 'WIFI')
-        if ($wifiNics.Count -gt 0) { return $wifiNics[0] }
-        return $null
+    param([ValidateSet('AUTO','WIRED','WIFI')][string]$PreferredType = 'AUTO', $Inventory)
+    if (-not $Inventory) { $Inventory = Get-AsanAdapterInventory -IncludeIPv4:($PreferredType -eq 'AUTO') }
+    if ($PreferredType -ne 'AUTO') {
+        return @($Inventory.Devices | Where-Object { (Get-AdapterConnectionType $_) -eq $PreferredType })[0]
     }
-    if ($PreferredType -eq 'WIRED') {
-        $wiredNics = @(Get-ValidAsanAdapter -TypeFilter 'WIRED')
-        if ($wiredNics.Count -gt 0) { return $wiredNics[0] }
-        return $null
+    foreach ($nic in $Inventory.Devices) {
+        if ($nic.Status -eq 'Up' -and $Inventory.Active[[int]$nic.ifIndex].Gateway) { return $nic }
     }
+    return @($Inventory.Devices)[0]
+}
 
-    $validNics   = @(Get-ValidAsanAdapter -TypeFilter 'ALL')
-    $validIdxSet = @($validNics | ForEach-Object { $_.ifIndex })
-
-    $activeCfg = @()
-    try {
-        $activeCfg = @(Get-NetIPConfiguration -ErrorAction Stop | Where-Object {
-            $null -ne $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' -and ($validIdxSet -contains $_.InterfaceIndex)
-        })
-    } catch {
-        foreach ($candidate in $validNics) {
-            if ($candidate.Status -eq 'Up' -and (Get-AsanDotNetIPv4 -Nic $candidate).Gateway) { return $candidate }
-        }
+function Get-AsanBackupAdapterRecommendation {
+    param($Devices, [string]$ConnectionType, [string]$Model)
+    $eligible = @($Devices | Where-Object { -not (Test-IsExcludedAdapter $_) })
+    $sameType = @($eligible | Where-Object { (Get-AdapterConnectionType $_) -eq $ConnectionType })
+    if ($Model) {
+        $exact = @($sameType | Where-Object { ([string]$_.InterfaceDescription).Trim() -ieq $Model.Trim() })[0]
+        if ($exact) { return $exact }
     }
-    if ($activeCfg.Count -gt 0) {
-        $wiredActive = @($activeCfg | Where-Object { (Get-AdapterConnectionType -Nic $_.NetAdapter) -eq 'WIRED' })[0]
-        $activeIndex = if ($wiredActive) { $wiredActive.InterfaceIndex } else { $activeCfg[0].InterfaceIndex }
-        return @($validNics | Where-Object { $_.ifIndex -eq $activeIndex })[0]
-    }
-
-    $upNic = @($validNics | Where-Object { $_.Status -eq 'Up' })[0]
-    if ($upNic) { return $upNic }
-
-    if ($validNics.Count -gt 0) { return $validNics[0] }
-    return $null
+    if ($sameType.Count) { return $sameType[0] }
+    return $eligible[0]
 }
 
 # ============================================================================
@@ -194,12 +251,20 @@ function Get-WifiConnectionInfo {
 }
 
 function Find-AsanWifiSetupExe {
-    $profileRoot = [Environment]::GetFolderPath('UserProfile')
+    param([switch]$AllowProfile)
+    $profileRoot = $env:USERPROFILE
+    if (-not $profileRoot) { $profileRoot = [Environment]::GetFolderPath('UserProfile') }
     $desktop = [Environment]::GetFolderPath('Desktop')
-    $systemAdmin = Join-Path $env:SystemDrive 'admin'
-    $directCandidates = @(
-        foreach ($root in $profileRoot, (Join-Path $desktop 'admin'), $systemAdmin) {
-            if (-not $root) { continue }
+    $admin = 'C:\Users\admin'
+    $legacyAdmin = Join-Path $env:SystemDrive 'admin'
+    $desktopAdmin = if ($desktop) { Join-Path $desktop 'admin' }
+    $fieldPackage = 'WiFi(ASAN)_자동설정\WiFi(ASAN)_자동설정.exe'
+    $direct = @(
+        (Join-Path $admin "드라이버(win10_x64)\$fieldPackage")
+        (Join-Path $profileRoot "드라이버(win10_x64)\$fieldPackage")
+        (Join-Path $admin "드라이버(win11_x64)\$fieldPackage")
+        (Join-Path $profileRoot "드라이버(win11_x64)\$fieldPackage")
+        foreach ($root in @($admin, $profileRoot, $desktopAdmin, $legacyAdmin, $OriginalLaunchDir) | Where-Object { $_ } | Select-Object -Unique) {
             foreach ($relative in '드라이버(win10_x64)\wifi\자동설정.exe', '드라이버(win10x64)\wifi\자동설정.exe',
                     '드라이버(win11_x64)\wifi\자동설정.exe', '드라이버(win11x64)\wifi\자동설정.exe',
                     'win10x64\wifi\자동설정.exe', 'win11x64\wifi\자동설정.exe', 'wifi\자동설정.exe') {
@@ -207,49 +272,70 @@ function Find-AsanWifiSetupExe {
             }
         }
     )
-    foreach ($p in $directCandidates) {
-        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    foreach ($file in $direct) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) { return $file }
     }
 
-    $boundedRoots = New-Object System.Collections.Generic.List[string]
-    if ($profileRoot -and (Test-Path -LiteralPath $profileRoot)) {
-        $profileSubDirs = @(Get-ChildItem -LiteralPath $profileRoot -Directory -ErrorAction SilentlyContinue | Where-Object {
-            $_.Name -match '(?i)드라이버|driver|win10|win11|wifi|admin'
-        })
-        foreach ($subdir in $profileSubDirs) { $boundedRoots.Add($subdir.FullName) }
-    }
-
-    $extraCandidates = @(
-        (Join-Path $desktop 'admin'),
-        (Join-Path $desktop 'wifi'),
-        $systemAdmin,
-        $OriginalLaunchDir
-    )
-    foreach ($ec in $extraCandidates) {
-        if ($ec -and (Test-Path -LiteralPath $ec)) { $boundedRoots.Add($ec) }
-    }
-
-    $uniqueRoots = @($boundedRoots | Select-Object -Unique)
-    foreach ($r in $uniqueRoots) {
-        $hits = @(Get-ChildItem -LiteralPath $r -Filter '자동설정.exe' -File -Recurse -Depth 3 -ErrorAction SilentlyContinue)
-        if ($hits.Count -gt 0) {
-            $wifiHit = @($hits | Where-Object { $_.FullName -match '(?i)wifi' })[0]
-            if ($wifiHit) { return $wifiHit.FullName }
-            return $hits[0].FullName
+    $roots = @(foreach ($parent in @($admin, $profileRoot, $OriginalLaunchDir, $desktop) | Where-Object { $_ } | Select-Object -Unique) {
+        Get-ChildItem -LiteralPath $parent -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(드라이버|driver|win10|win11|wifi|admin)' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            Select-Object -ExpandProperty FullName
+    })
+    $roots += @($desktopAdmin, $legacyAdmin | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })
+    $roots = @($roots | Select-Object -Unique)
+    foreach ($filter in '자동설정.exe', '*자동설정*.exe') {
+        foreach ($root in $roots) {
+            $hits = @(Get-ChildItem -LiteralPath $root -Filter $filter -File -Recurse -Depth 3 -ErrorAction SilentlyContinue)
+            $preferred = @($hits | Where-Object FullName -match '(?i)wifi' | Select-Object -First 1)[0]
+            if ($preferred) { return $preferred.FullName }
+            if ($hits.Count) { return $hits[0].FullName }
         }
     }
-    return $null
+    if ($AllowProfile) {
+        foreach ($file in $direct) {
+            $xml = Join-Path ([IO.Path]::GetDirectoryName($file)) 'Wi-Fi-ASAN.xml'
+            if (Test-Path -LiteralPath $xml -PathType Leaf) { return $xml }
+        }
+        foreach ($root in $roots) {
+            $xml = Get-ChildItem -LiteralPath $root -Filter 'Wi-Fi-ASAN.xml' -File -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($xml) { return $xml.FullName }
+        }
+    }
+}
+
+function Invoke-AsanWifiSetup {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$Path)
+    $name = [IO.Path]::GetFileName($Path)
+    if ($name -ine 'Wi-Fi-ASAN.xml' -and $name -notlike '*자동설정*.exe') {
+        throw '무선 자동설정 실행 파일 또는 Wi-Fi-ASAN.xml을 선택하세요.'
+    }
+    $folder = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
+    if (-not $PSCmdlet.ShouldProcess($folder, 'Install the Wi-Fi profile')) { return }
+    $failure = '자동설정 실행 파일을 찾을 수 없습니다.'
+    if ($name -like '*.exe' -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        try {
+            $process = Start-Process -FilePath $Path -WorkingDirectory $folder -Wait -PassThru -ErrorAction Stop
+            try {
+                if ($process.ExitCode -eq 0) { return }
+                $failure = "자동설정 종료 코드 $($process.ExitCode)"
+            } finally { $process.Dispose() }
+        } catch { $failure = $_.Exception.Message }
+    }
+    $profilePath = Join-Path $folder 'Wi-Fi-ASAN.xml'
+    if (-not (Test-Path -LiteralPath $profilePath -PathType Leaf)) { throw $failure }
+    $result = Invoke-NativeCommandCP949 -FilePath 'netsh.exe' -Arguments ('wlan add profile filename="{0}"' -f $profilePath)
+    if ($result.ExitCode -ne 0) { throw "$failure Wi-Fi 프로파일 등록 실패 (종료 코드 $($result.ExitCode))" }
 }
 
 function Initialize-AsanWifiAdapter {
     param($WifiNic)
     try { Start-Service -Name 'WlanSvc' -ErrorAction SilentlyContinue } catch { Write-Verbose $_.Exception.Message }
-    if ($WifiNic.Status -eq 'Disabled') {
+    if ($WifiNic.Status -eq 'Disabled' -or ($WifiNic.DotNetAdapter -and $WifiNic.Status -ne 'Up')) {
         Write-Host "무선 어댑터 $($WifiNic.Name) 활성화 중"
         try {
             Set-AsanAdapterEnabled -Nic $WifiNic -Enabled $true
-            Start-Sleep -Seconds 2
-            return (Get-AsanNetAdapter -InterfaceIndex $WifiNic.ifIndex)
+            return (Wait-AsanAdapterLink -Nic $WifiNic -State Enabled -TimeoutMs 2000).Nic
         } catch {
             Write-Warning $_.Exception.Message
         }
@@ -301,12 +387,12 @@ function Invoke-AsanWifiPreparation {
 
     Write-Host ''
     Write-Host '  [Wi-Fi 1단계] 필수 무선 설정 프로그램(자동설정.exe) 탐색 중...' -ForegroundColor Yellow
-    $setupExe = Find-AsanWifiSetupExe
+    $setupExe = Find-AsanWifiSetupExe -AllowProfile
 
     if (-not $setupExe) {
         Write-Host '  [경고] 지정된 드라이버/wifi 폴더 내에서 자동설정.exe를 자동으로 찾지 못했습니다.' -ForegroundColor Red
         $manualExe = ([string](Read-Host '  자동설정.exe 전체 경로를 직접 입력하거나, 이미 설치됐으면 Enter로 건너뛰세요')).Trim().Trim('"')
-        if ($manualExe -and [IO.Path]::GetFileName($manualExe) -eq '자동설정.exe' -and [IO.File]::Exists($manualExe)) {
+        if ($manualExe -and ([IO.Path]::GetFileName($manualExe) -like '*자동설정*.exe' -or [IO.Path]::GetFileName($manualExe) -ieq 'Wi-Fi-ASAN.xml') -and [IO.File]::Exists($manualExe)) {
             $setupExe = $manualExe
         }
     }
@@ -315,7 +401,7 @@ function Invoke-AsanWifiPreparation {
         Write-Host "  -> 발견된 파일: $setupExe" -ForegroundColor Green
         Write-Host '  -> [자동설정.exe] 를 실행합니다. 설치 창이 뜨면 완료될 때까지 기다려 주세요...' -ForegroundColor Cyan
         try {
-            Start-Process -FilePath $setupExe -Wait -ErrorAction Stop
+            Invoke-AsanWifiSetup -Path $setupExe -Confirm:$false
             Write-Host '  -> [자동설정.exe] 실행 완료!' -ForegroundColor Green
         } catch {
             Write-Host "  -> [경고] 자동설정.exe 실행 중 오류: $($_.Exception.Message)" -ForegroundColor Red
@@ -373,8 +459,9 @@ function Invoke-AsanWifiPreparation {
         } elseif ($wAct -ieq 'A') {
             Connect-AsanWifiProfile -AdapterName $nicName
         } elseif ($wAct -ieq 'S') {
-            if ($setupExe -and (Test-Path -LiteralPath $setupExe)) {
-                Start-Process -FilePath $setupExe -Wait -ErrorAction SilentlyContinue
+            if ($setupExe) {
+                try { Invoke-AsanWifiSetup -Path $setupExe -Confirm:$false }
+                catch { Write-Warning $_.Exception.Message }
             }
         }
     }
@@ -391,16 +478,19 @@ function Get-AdapterRegistryIPv4 {
     try {
         $p = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
     } catch { return $null }
-    $ipVal  = @($p.IPAddress | Where-Object { $_ })[0]
-    $subVal = @($p.SubnetMask | Where-Object { $_ })[0]
-    $gwVal  = @($p.DefaultGateway | Where-Object { $_ })[0]
+    $addresses = @($p.IPAddress | Where-Object { $_ })
+    $subnets = @($p.SubnetMask | Where-Object { $_ })
+    $gateways = @($p.DefaultGateway | Where-Object { $_ })
     $dnsVal = [string]$p.NameServer
     return [pscustomobject]@{
         RegPath    = $regPath
         EnableDHCP = $p.EnableDHCP
-        IP         = [string]$ipVal
-        Subnet     = [string]$subVal
-        Gateway    = [string]$gwVal
+        IP         = [string]$addresses[0]
+        Subnet     = [string]$subnets[0]
+        Gateway    = [string]$gateways[0]
+        IPAddresses = $addresses
+        Subnets = $subnets
+        Gateways = $gateways
         DNS        = $dnsVal
     }
 }
@@ -454,11 +544,13 @@ public static class AsanLocalJoinInfo
 }
 
 function Get-AsanWorkgroup {
-    try {
-        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
-        if ($cs.Workgroup) { return [string]$cs.Workgroup }
-        if ($cs.PartOfDomain) { return '' }
-    } catch { Write-Verbose $_.Exception.Message }
+    if (-not $script:AsanComputerSystemUnavailable) {
+        try {
+            $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+            if ($cs.Workgroup) { return [string]$cs.Workgroup }
+            if ($cs.PartOfDomain) { return '' }
+        } catch { $script:AsanComputerSystemUnavailable = $true; Write-Verbose $_.Exception.Message }
+    }
     $localGroup = Get-AsanLocalWorkgroup
     if ($localGroup) { return $localGroup }
     try {
@@ -469,97 +561,74 @@ function Get-AsanWorkgroup {
 }
 
 function Get-CurrentSystemNetInfo {
-    param($CustomNic = $null, [switch]$UseConfiguredGatewayOnly)
-    $workgroup = Get-AsanWorkgroup
+    param($CustomNic, [switch]$UseConfiguredGatewayOnly, $Inventory, $WifiStatus, $ComputerInfo)
+    if (-not $Inventory -and -not $CustomNic) { $Inventory = Get-AsanAdapterInventory -IncludeIPv4 }
+    $nic = if ($CustomNic) { $CustomNic } else { Get-TargetNetAdapter -Inventory $Inventory }
+    $workgroup = if ($ComputerInfo) { $ComputerInfo.Workgroup } else { Get-AsanWorkgroup }
     if (-not $workgroup) { $workgroup = 'WORKGROUP' }
 
-    $nic = if ($CustomNic) { $CustomNic } else { Get-TargetNetAdapter -PreferredType 'AUTO' }
-    $connType  = if ($nic) { Get-AdapterConnectionType -Nic $nic } else { 'UNKNOWN' }
-    $wifiSsid  = ''
-    $ip        = '0.0.0.0'
-    $gw        = '0.0.0.0'
+    $connType = Get-AdapterConnectionType $nic
+    $status = if ($nic) { [string]$nic.Status } else { 'None' }
+    $wifiSsid = ''
+    $ip = $gw = '0.0.0.0'
     $actualSub = $FixedSubnetMask
-    $isDhcp    = $false
-    $status    = if ($nic) { [string]$nic.Status } else { 'None' }
-    $adapterName = if ($nic) { "$($nic.Name) [$status]" } else { '유효한 유선/무선 어댑터 없음' }
-
+    $isDhcp = $false
+    $activeDns = @()
     if ($nic) {
         if ($connType -eq 'WIFI') {
-            $wi = Get-WifiConnectionInfo -Nic $nic
-            if ($wi.SSID) { $wifiSsid = $wi.SSID }
+            if (-not $WifiStatus) { $WifiStatus = Get-WifiConnectionInfo -Nic $nic }
+            $wifiSsid = [string]$WifiStatus.SSID
         }
 
-        $ipIf = $ipObj = $netCfg = $null
-        try {
-            $ipIf = Get-NetIPInterface -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction Stop
-        } catch { Write-Verbose $_.Exception.Message }
-        try {
-            $ipObj = @(Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.IPAddress -notmatch '^169\.254\.' })[0]
-        } catch { Write-Verbose $_.Exception.Message }
-        try {
-            $netCfg = Get-NetIPConfiguration -InterfaceIndex $nic.ifIndex -ErrorAction Stop
-        } catch { Write-Verbose $_.Exception.Message }
-        $dotNetIp = $null
-        if (-not $ipIf -or -not $ipObj -or -not $netCfg.IPv4DefaultGateway) { $dotNetIp = Get-AsanDotNetIPv4 -Nic $nic }
-        if (-not $ipObj -and $dotNetIp) {
-            $ipObj = @($dotNetIp.Addresses | Where-Object { $_.IPAddress -notmatch '^169\.254\.' })[0]
-        }
-        if ($ipIf) {
-            $isDhcp = ([string]$ipIf.Dhcp -ieq 'Enabled')
-        } elseif ($dotNetIp -and $null -ne $dotNetIp.IsDhcp) {
-            $isDhcp = $dotNetIp.IsDhcp
-        }
-
+        $active = if ($Inventory) { $Inventory.Active[[int]$nic.ifIndex] } else { Get-AsanActiveIPv4 -Nic $nic }
+        $addresses = @($active.Addresses | Where-Object { $_.IPAddress -and $_.IPAddress -notmatch '^169\.254\.' })
+        $ipObj = @($addresses | Where-Object AddressState -eq 'Preferred')[0]
+        if (-not $ipObj) { $ipObj = $addresses[0] }
         if ($ipObj) {
             $ip = [string]$ipObj.IPAddress
-            if ($ipObj.SubnetMask) {
-                $actualSub = $ipObj.SubnetMask
-            } elseif ($null -ne $ipObj.PrefixLength) {
-                $actualSub = Convert-PrefixToSubnetMask -PrefixLength ([int]$ipObj.PrefixLength)
-            }
+            if ($ipObj.SubnetMask) { $actualSub = $ipObj.SubnetMask }
+            elseif ($null -ne $ipObj.PrefixLength) { $actualSub = Convert-PrefixToSubnetMask -PrefixLength $ipObj.PrefixLength }
         }
+        if ($active.Gateway) { $gw = $active.Gateway }
+        if ($null -ne $active.IsDhcp) { $isDhcp = $active.IsDhcp }
+        $activeDns = @($active.Dns | Where-Object { $_ })
 
-        if ($netCfg -and $netCfg.IPv4DefaultGateway) {
-            $gw = [string](@($netCfg.IPv4DefaultGateway)[0].NextHop)
-        } elseif ($dotNetIp -and $dotNetIp.Gateway) {
-            $gw = $dotNetIp.Gateway
-        }
-
-        $regInfo = Get-AdapterRegistryIPv4 -Nic $nic
-        if ($regInfo) {
-            if (-not $ipIf -and $null -eq $dotNetIp.IsDhcp) {
-                $isDhcp = ($regInfo.EnableDHCP -eq 1)
-            }
-            if ($gw -eq '0.0.0.0' -and $regInfo.EnableDHCP -eq 0 -and (Test-ValidIPv4 -Ip $regInfo.Gateway)) {
-                $gw = $regInfo.Gateway
-            }
-            if ($ip -eq '0.0.0.0' -and $regInfo.EnableDHCP -eq 0 -and (Test-ValidIPv4 -Ip $regInfo.IP)) {
-                $ip = $regInfo.IP
-                if (Test-ValidIPv4 -Ip $regInfo.Subnet)  { $actualSub = $regInfo.Subnet }
+        if (-not $ipObj -or -not $active.Gateway -or $null -eq $active.IsDhcp) {
+            $regInfo = Get-AdapterRegistryIPv4 -Nic $nic
+            if ($regInfo) {
+                if ($null -eq $active.IsDhcp) { $isDhcp = ($regInfo.EnableDHCP -eq 1) }
+                if ($regInfo.EnableDHCP -eq 0) {
+                    if (-not $active.Gateway -and (Test-ValidIPv4 $regInfo.Gateway)) { $gw = $regInfo.Gateway }
+                    if (-not $ipObj -and (Test-ValidIPv4 $regInfo.IP)) {
+                        $ip = $regInfo.IP
+                        if (Test-ValidIPv4 $regInfo.Subnet) { $actualSub = $regInfo.Subnet }
+                    }
+                }
             }
         }
-
-        if (-not $UseConfiguredGatewayOnly -and $gw -eq '0.0.0.0' -and $ip -ne '0.0.0.0' -and $ip -match '^(\d+\.\d+\.\d+)\.\d+$') {
-            $gw = "$($matches[1]).1"
-        }
+        if (-not $UseConfiguredGatewayOnly -and $gw -eq '0.0.0.0' -and $ip -ne '0.0.0.0') { $gw = Get-GatewayFromIP $ip }
     }
 
-    return [pscustomobject]@{
-        ComputerName     = [string]$env:COMPUTERNAME
-        PendingName      = Get-PendingComputerName
-        Workgroup        = $workgroup
-        ConnectionType   = $connType
-        WifiSSID         = $wifiSsid
-        LinkStatus       = $status
+    [pscustomobject]@{
+        ComputerName = [string]$env:COMPUTERNAME
+        PendingName = if ($ComputerInfo) { $ComputerInfo.PendingName } else { Get-PendingComputerName }
+        Workgroup = $workgroup
+        ConnectionType = $connType
+        WifiSSID = $wifiSsid
+        LinkStatus = $status
         IsCableUnplugged = ($connType -eq 'WIRED' -and $status -ne 'Up')
-        IsDHCP           = $isDhcp
-        IPAddress        = $ip
-        SubnetMask       = $FixedSubnetMask
+        IsDHCP = $isDhcp
+        IPAddress = $ip
+        SubnetMask = $FixedSubnetMask
         ActualSubnetMask = $actualSub
-        Gateway          = $gw
-        DnsPrimary       = $FixedDnsPrimary
-        DnsSecondary     = $FixedDnsSecond
-        AdapterName      = $adapterName
-        MacAddress       = if ($nic) { [string]$nic.MacAddress } else { '' }
+        Gateway = $gw
+        DnsPrimary = $FixedDnsPrimary
+        DnsSecondary = $FixedDnsSecond
+        ActiveDns = $activeDns
+        AdapterName = if ($nic) { "$($nic.Name) [$status]" } else { '유효한 유선/무선 어댑터 없음' }
+        AdapterGuid = [string]$nic.InterfaceGuid
+        AdapterIndex = [int]$nic.ifIndex
+        AdapterModel = [string]$nic.InterfaceDescription
+        MacAddress = [string]$nic.MacAddress
     }
 }

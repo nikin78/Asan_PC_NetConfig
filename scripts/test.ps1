@@ -1,6 +1,6 @@
 ﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='Colored interactive output and status messages belong on the host stream.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification='Local mocks isolate the development PC from native and system mutations.')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanUiWorker|AsanConsole|AsanWinFormsHost|Sleep|Process)|Set-(NetIPInterface|DnsClientServerAddress|ItemProperty|AsanAdapterEnabled)|Remove-Net(IPAddress|Route)|New-(AsanGuiForm|NetIPAddress|Object|Nc6FixtureProcess))$')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='These local stand-ins record or simulate actions without changing the system.', Scope='Function', Target='^(Start-(AsanUiWorker|AsanConsole|AsanWinFormsHost|Sleep|Process)|Set-(NetIPInterface|NetIPAddress|DnsClientServerAddress|ItemProperty|AsanAdapterEnabled)|Remove-Net(IPAddress|Route)|New-(AsanGuiForm|NetIPAddress|NetRoute|Object|Nc6FixtureProcess))$')]
 param([string]$EmbeddedBatPath = '')
 
 $ErrorActionPreference = 'Stop'
@@ -261,23 +261,75 @@ exit 0
 Test-AsanLauncherSession
 
 & {
-    $installerFixture = Join-Path $PSScriptRoot 'installer-fixture'
+    $fixtureRoot = Join-Path $PSScriptRoot ('wifi-fixture-' + [guid]::NewGuid().ToString('N'))
+    $fieldFolder = Join-Path $fixtureRoot '드라이버(win10_x64)\WiFi(ASAN)_자동설정'
+    $legacyFolder = Join-Path $fixtureRoot '드라이버(example)\a\b\WiFi'
+    $installer = Join-Path $fieldFolder 'WiFi(ASAN)_자동설정.exe'
+    $profileFile = Join-Path $fieldFolder 'Wi-Fi-ASAN.xml'
+    $legacyExe = Join-Path $legacyFolder 'Example자동설정.exe'
+    $fixtureCommands = [Collections.Generic.List[string]]::new()
+    $mockExitCode = 5
+    $oldProfileRoot = $env:USERPROFILE
+    $oldLaunchDir = $script:OriginalLaunchDir
     function Test-Path {
-        param([string]$LiteralPath)
-        $LiteralPath -eq $installerFixture
+        param($LiteralPath, $PathType)
+        if (-not $LiteralPath.StartsWith($fixtureRoot, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath -PathType $PathType
     }
     function Get-ChildItem {
-        param([string]$LiteralPath,[string]$Filter,[switch]$Directory,[switch]$File,[switch]$Recurse,[uint32]$Depth,[string]$ErrorAction)
-        if ($Directory) { return }
-        Assert-Equal ($File -and $ErrorAction -eq 'SilentlyContinue') $true 'Installer scan selects files and tolerates unreadable folders'
-        Assert-Equal ($LiteralPath -eq $installerFixture -and $Recurse -and $Depth -eq 3 -and $Filter -eq '자동설정.exe') $true 'Wi-Fi setup discovery searches bounded levels for the GUI-compatible exact filename'
-        [pscustomobject]@{ FullName = (Join-Path $installerFixture 'wifi\자동설정.exe') }
+        [CmdletBinding()]
+        param($LiteralPath, $Filter, [switch]$Directory, [switch]$File, [switch]$Recurse, [uint32]$Depth)
+        if (-not $LiteralPath.StartsWith($fixtureRoot, [StringComparison]::OrdinalIgnoreCase)) { return }
+        if ($Directory) { Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $LiteralPath -Directory; return }
+        if (-not ($File -and $Recurse -and $Depth -eq 3)) { throw 'Unbounded installer traversal.' }
+        Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $LiteralPath -Filter $Filter -File -Recurse -Depth $Depth
     }
-    $savedLaunchDir = $script:OriginalLaunchDir
-    $script:OriginalLaunchDir = $installerFixture
+    function Start-Process {
+        [CmdletBinding()]
+        param($FilePath, $WorkingDirectory, [switch]$Wait, [switch]$PassThru)
+        if ($FilePath -ne $installer -or $WorkingDirectory -ne $fieldFolder -or -not ($Wait -and $PassThru)) {
+            throw 'Unexpected Wi-Fi installer launch.'
+        }
+        $fixtureCommands.Add('EXE')
+        $process = [pscustomobject]@{ ExitCode = $mockExitCode; Commands = $fixtureCommands }
+        $process | Add-Member ScriptMethod Dispose { $this.Commands.Add('DISPOSE') }
+        $process
+    }
+    function Invoke-NativeCommandCP949 {
+        param($FilePath, $Arguments)
+        if ($FilePath -ne 'netsh.exe' -or $Arguments -cne ('wlan add profile filename="{0}"' -f $profileFile)) {
+            throw 'Unexpected WLAN profile registration.'
+        }
+        $fixtureCommands.Add('PROFILE')
+        [pscustomobject]@{ ExitCode = 0 }
+    }
     try {
-        Assert-Equal (Find-AsanWifiSetupExe) (Join-Path $installerFixture 'wifi\자동설정.exe') 'Wi-Fi setup search returns the usable installer'
-    } finally { $script:OriginalLaunchDir = $savedLaunchDir }
+        [void][IO.Directory]::CreateDirectory($fieldFolder)
+        [void][IO.Directory]::CreateDirectory($legacyFolder)
+        [IO.File]::WriteAllText($installer, '')
+        [IO.File]::WriteAllText($profileFile, '')
+        [IO.File]::WriteAllText($legacyExe, '')
+        $env:USERPROFILE = $fixtureRoot
+        $script:OriginalLaunchDir = $fixtureRoot
+        Assert-Equal (Find-AsanWifiSetupExe) $installer 'Field Wi-Fi package takes priority over legacy installers'
+        Invoke-AsanWifiSetup -Path $installer
+        Assert-Equal ($fixtureCommands -join ',') 'EXE,DISPOSE,PROFILE' 'Failed installer uses its working directory and falls back to the sibling XML'
+        $mockExitCode = 0
+        $fixtureCommands.Clear()
+        Invoke-AsanWifiSetup -Path $installer
+        Assert-Equal ($fixtureCommands -join ',') 'EXE,DISPOSE' 'Successful installer skips the XML registration'
+        [IO.File]::Delete($installer)
+        Assert-Equal (Find-AsanWifiSetupExe) $legacyExe 'Legacy wildcard search finds an installer within three levels'
+        [IO.File]::Delete($legacyExe)
+        Assert-Equal (Find-AsanWifiSetupExe -AllowProfile) $profileFile 'Missing EXE leaves the field profile discoverable'
+        $fixtureCommands.Clear()
+        Invoke-AsanWifiSetup -Path $installer
+        Assert-Equal ($fixtureCommands -join ',') 'PROFILE' 'Missing installer directly registers the sibling XML'
+    } finally {
+        $env:USERPROFILE = $oldProfileRoot
+        $script:OriginalLaunchDir = $oldLaunchDir
+        if ([IO.Directory]::Exists($fixtureRoot)) { [IO.Directory]::Delete($fixtureRoot, $true) }
+    }
 }
 
 & {
@@ -303,8 +355,8 @@ Test-AsanLauncherSession
             $form
         }
         function Close-AsanGui { $script:AsanGui = $null }
-        function Hide-AsanGuiConsole { $script:entryCalls.Add('HIDE'); [IntPtr]42 }
-        function Show-AsanGuiConsole { if ($args[0] -eq [IntPtr]42) { $script:entryCalls.Add('SHOW') } }
+        function Hide-AsanGuiConsole { $script:entryCalls.Add('HIDE') }
+        function Show-AsanGuiConsole { $script:entryCalls.Add('SHOW') }
         function Show-AsanGuiFatalError { $script:entryCalls.Add('ERROR') }
         function Start-AsanConsole { $script:entryCalls.Add('CLI') }
     }
@@ -320,21 +372,23 @@ Test-AsanLauncherSession
     $entryPoint = [scriptblock]::Create(@($stubs.ToString(), $guiHost.Extent.Text, $entryBody) -join [Environment]::NewLine)
     $script:simulateGuiFailure = ''
     Assert-Equal (& $entryPoint) 0 'Normal GUI exit succeeds'
-    Assert-Equal ($script:entryCalls -join ',') 'GUI,WORKER' 'GUI starts its worker on Shown with the console untouched'
+    Assert-Equal ($script:entryCalls -join ',') 'HIDE,GUI,WORKER' 'GUI hides the console and leaves it hidden after normal close'
     $script:entryCalls.Clear()
     Assert-Equal (& $entryPoint --cli) 0 'CLI exit succeeds'
     Assert-Equal ($script:entryCalls -join ',') 'CLI' 'CLI skips GUI initialization'
     $script:entryCalls.Clear()
     $script:simulateGuiFailure = 'Startup'
     Assert-Equal (& $entryPoint) 1 'GUI startup failure exits with an error'
-    Assert-Equal ($script:entryCalls -join ',') 'GUI,ERROR' 'GUI startup failure displays an error with the console still visible'
+    Assert-Equal ($script:entryCalls -join ',') 'HIDE,GUI,ERROR' 'GUI startup failure uses the fatal error dialog'
     $script:entryCalls.Clear()
     $script:simulateGuiFailure = 'AfterShown'
     Assert-Equal (& $entryPoint) 1 'GUI failure after Shown exits with an error'
-    Assert-Equal ($script:entryCalls -join ',') 'GUI,WORKER,ERROR' 'Fatal GUI failure is reported with the console still visible'
+    Assert-Equal ($script:entryCalls -join ',') 'HIDE,GUI,WORKER,ERROR' 'GUI failure after Shown uses the fatal error dialog'
     $bootstrap = [IO.File]::ReadAllText((Join-Path $root 'src\launcher_bootstrap.ps1'))
     $forms = [IO.File]::ReadAllText((Join-Path $root 'src\60_gui_winforms.ps1'))
-    Assert-Equal (($bootstrap + $forms) -match 'WindowStyle\s*=\s*''Hidden''|GetConsoleWindow|ShowWindow') $false 'Elevated launcher and WinForms leave the console visible'
+    Assert-Equal ($bootstrap -match 'if \(-not \$cli\) \{ \$elevation\.WindowStyle = ''Hidden'' \}') $true 'UAC only hides the GUI supervisor'
+    Assert-Equal ($forms -match 'GetConsoleWindow\(\)' -and $forms -match 'ShowWindow\(\$window, 0\)') $true 'GUI hides an inherited console using Win32'
+    Assert-Equal (($forms + $actions + $entryText) -match 'SW_SHOW|ShowWindow\(\$window, (?!0\))') $false 'GUI never restores the console during cleanup'
 }
 
 Initialize-Nc6Win32Probe
@@ -399,6 +453,14 @@ try {
     function Get-Process { param($Name, $ErrorAction) if ($Name -eq 'n6clientui' -and $ErrorAction -eq 'SilentlyContinue') { $fixtureProcesses } }
     $current = [Diagnostics.Process]::GetCurrentProcess()
     try { $session = $current.SessionId } finally { $current.Dispose() }
+    $script:fixtureNc6Writes = 0
+    function Start-Process { $script:fixtureNc6Writes++ }
+    function Start-Sleep { $script:fixtureNc6Writes++ }
+    $fixtureProcesses = @()
+    Assert-Equal (Get-NetClient6Info).NetClientAssetId '' 'Missing NetClient6 process returns directly'
+    $fixtureProcesses = @((New-Nc6FixtureProcess $session ([IntPtr]::Zero)))
+    Assert-Equal (Get-NetClient6Info).NetClientAssetId '' 'NetClient6 process with no window returns directly'
+    Assert-Equal $script:fixtureNc6Writes 0 'NetClient6 probe neither launches nor waits for a missing window'
     $windows = [Collections.Generic.List[IntPtr]]::new()
     try {
         foreach ($controls in @(@{1070='OTHER';1050='OTHER'}, @{1089='Old location'}, @{1070='C249800H3';1050='1234'})) {
@@ -527,10 +589,34 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         NetClientDept = '사용부서'; NetClientUserDept = '부서명'; NetClientIP = '192.0.2.20'
         NetClientSubnet = '255.255.255.0'; NetClientGateway = '192.0.2.1'; NetClientDns = '192.0.2.53'
     }
+    $wired = [pscustomobject]@{ ifIndex = 1; Name = 'Ethernet'; InterfaceDescription = 'Fixture LAN'; Status = 'Up'; HardwareInterface = $true }
+    $wifi = [pscustomobject]@{ ifIndex = 2; Name = 'Wi-Fi 2'; InterfaceDescription = 'Fixture Wireless'; Status = 'Disconnected'; MacAddress = '02-00-00-00-00-02'; HardwareInterface = $true }
+    $otherWifi = [pscustomobject]@{ ifIndex = 3; Name = 'Wi-Fi'; InterfaceDescription = 'Alternate Wireless'; Status = 'Up'; HardwareInterface = $true }
+    $bt = [pscustomobject]@{ ifIndex = 4; Name = 'Bluetooth LAN'; HardwareInterface = $true }
+    $virtual = [pscustomobject]@{ ifIndex = 5; Name = 'vEthernet'; Virtual = $true }
+    $vpn = [pscustomobject]@{ ifIndex = 6; Name = 'Fixture VPN' }
+    function Get-NetAdapter { $wired; $wifi; $otherWifi; $bt; $virtual; $vpn }
+    $inventory = Get-AsanAdapterInventory
+    $pc | Add-Member -NotePropertyMembers @{
+        ConnectionType = 'WIFI'; AdapterIndex = 2; AdapterModel = $wifi.InterfaceDescription
+        MacAddress = $wifi.MacAddress; LinkStatus = $wifi.Status; AdapterName = $wifi.Name
+    }
     $path = $null
     try {
-        $path = Save-AsanNetworkBackup -cur $pc -nc6 $nc -SaveDir $PSScriptRoot
+        $path = Save-AsanNetworkBackup -cur $pc -nc6 $nc -SaveDir $PSScriptRoot -Inventory $inventory
         $saved = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-Equal $saved.OldAdapterModel 'Fixture Wireless' 'Backup records the selected hardware model'
+        Assert-Equal $saved.OldAdapterMac $wifi.MacAddress 'Backup records the selected MAC'
+        Assert-Equal $saved.OldAdapterStatus 'Disconnected' 'Backup records the selected status'
+        Assert-Equal $saved.Adapters.Count 3 'Backup includes the physical wired and wireless adapters'
+        Assert-Equal @($saved.Adapters | Where-Object IsPrimary).Name 'Wi-Fi 2' 'Only the selected Wi-Fi adapter is primary'
+        Assert-Equal $saved.ExcludedAdapters.Bluetooth.Count 1 'Backup counts excluded Bluetooth'
+        Assert-Equal $saved.ExcludedAdapters.Bluetooth.Names[0] 'Bluetooth LAN' 'Backup labels excluded Bluetooth'
+        Assert-Equal $saved.ExcludedAdapters.Virtual.Count 1 'Backup counts excluded virtual adapters'
+        Assert-Equal $saved.ExcludedAdapters.VPN.Count 1 'Backup counts excluded VPN'
+        Assert-Equal (Get-AsanBackupAdapterRecommendation $inventory.Devices $saved.ConnectionType $saved.OldAdapterModel).Name 'Wi-Fi 2' 'Restore prefers an exact same-type model over another linked Wi-Fi adapter'
+        $legacy = '{"ConnectionType":"WIFI","OldAdapter":"Wi-Fi"}' | ConvertFrom-Json
+        Assert-Equal (Get-AsanBackupAdapterRecommendation $inventory.Devices $legacy.ConnectionType $legacy.OldAdapterModel).Name 'Wi-Fi' 'Legacy backup recommends the active adapter of its type'
         foreach ($name in $nc.PSObject.Properties.Name) {
             Assert-Equal $saved.$name $nc.$name "Backup JSON round-trips $name"
         }
@@ -720,9 +806,10 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
 
 # WMI, registry and computer identity are isolated from the development PC.
 & {
-    function Get-CimInstance { throw 'WMI unavailable' }
-    function Get-NetAdapter { throw 'NetAdapter CIM unavailable' }
-    function Get-NetIPInterface { throw 'NetTCPIP CIM unavailable' }
+    $script:fixtureProviderCalls = @{}
+    function Get-CimInstance { $script:fixtureProviderCalls.Computer++; throw 'WMI unavailable' }
+    function Get-NetAdapter { $script:fixtureProviderCalls.Adapter++; throw 'NetAdapter CIM unavailable' }
+    function Get-NetIPInterface { $script:fixtureProviderCalls.Ip++; throw 'NetTCPIP CIM unavailable' }
     function Get-NetIPAddress { throw 'NetTCPIP CIM unavailable' }
     function Get-NetIPConfiguration { throw 'NetTCPIP CIM unavailable' }
     function Get-AsanLocalWorkgroup { $mockLocalGroup }
@@ -739,7 +826,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     function Get-PendingComputerName { '' }
 
     $mockNic = [pscustomobject]@{
-        ifIndex = 42; Name = 'Test Ethernet'; Status = 'Up'; DotNetAdapter = $true
+        ifIndex = 42; Name = 'Test Ethernet'; Status = 'Up'; DotNetAdapter = $true; InterfaceType = 6
         InterfaceGuid = '852100c2-ec67-451a-a8dc-ca94e42ae999'
     }
     $registryGroup = 'TESTGROUP'
@@ -760,6 +847,7 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
         IsDhcp = $true
         Addresses = @([pscustomobject]@{ IPAddress = '192.0.2.43'; SubnetMask = '255.255.255.128' })
         Gateway = '192.0.2.2'
+        Dns = @('192.0.2.53', '198.51.100.53')
     }
     $info = Get-CurrentSystemNetInfo -CustomNic $mockNic
     Assert-Equal $info.Workgroup 'NATIVEGROUP' 'Read-only native workgroup takes precedence'
@@ -767,11 +855,16 @@ Assert-Equal ((Find-AssetRecord -OldId ($duplicate.Value[0].OldID + '_') -IpAddr
     Assert-Equal $info.ActualSubnetMask '255.255.255.128' '.NET subnet available under CIM failure'
     Assert-Equal $info.Gateway '192.0.2.2' '.NET live gateway takes precedence'
     Assert-Equal $info.IsDHCP $true '.NET reports DHCP under CIM failure'
+    Assert-Equal ($info.ActiveDns -join ',') '192.0.2.53,198.51.100.53' '.NET reports active ordered DNS under CIM failure'
+    foreach ($provider in 'Computer', 'Adapter', 'Ip') {
+        Assert-Equal $script:fixtureProviderCalls[$provider] 1 "Failed $provider provider is queried once per session"
+    }
 
     $mockNic = $null
     $info = Get-CurrentSystemNetInfo
     Assert-Equal $info.ConnectionType 'UNKNOWN' 'CIM failure with no adapter stays usable'
     Assert-Equal $info.IPAddress '0.0.0.0' 'No adapter returns default IPv4'
+    $script:AsanComputerSystemUnavailable = $script:AsanNetAdapterUnavailable = $script:AsanNetTcpIpUnavailable = $false
 
     function Add-Computer { $calls.Add('Add'); throw 'WMI unavailable' }
     function Rename-Computer { $calls.Add('Rename'); throw 'WMI unavailable' }
@@ -916,6 +1009,7 @@ Assert-Equal ($guiTasks.Count -gt 0) $true "All $($guiTasks.Count) GUI runspace 
         $eAst = [Management.Automation.Language.Parser]::ParseInput($entryTextZero, [ref]$eTok, [ref]$eErr)
         $eBody = $entryTextZero.Substring($eAst.EndBlock.Statements[0].Extent.StartOffset) -replace '(?m)^(\s*)exit ([01])\r?$', '$1return $2'
         $zeroStubs = {
+            function Hide-AsanGuiConsole {}
             function Start-AsanWinFormsHost { $entryCallsZero.Add('GUI_OK'); return $false }
             function Start-AsanConsole { $entryCallsZero.Add('CLI_OK') }
             function Show-AsanGuiFatalError { $entryCallsZero.Add('FATAL') }
@@ -1082,104 +1176,151 @@ if (Get-Module -ListAvailable PSScriptAnalyzer) {
     Write-Host '[SKIP] PSScriptAnalyzer is not installed'
 }
 
-# Replace every network operation exercised below with a local mock.
-function netsh.exe { throw 'Unexpected direct netsh execution.' }
-function Set-NetIPInterface {}
-function Get-NetIPAddress { [pscustomobject]@{ IPAddress = $testIp; PrefixLength = 24; AddressState = $script:addressStates.Dequeue() } }
-function Remove-NetIPAddress {}
-function Get-NetRoute {}
-function Remove-NetRoute {}
-function New-NetIPAddress {}
-function Set-DnsClientServerAddress {}
-function Get-CimInstance {}
-function Invoke-CimMethod { throw 'Unexpected CIM write.' }
-function Set-ItemProperty {}
-function Get-AsanNetAdapter { $testNic }
-function Get-NetIPConfiguration { [pscustomobject]@{ IPv4DefaultGateway = [pscustomobject]@{ NextHop = $testGw } } }
-function Get-DnsClientServerAddress { [pscustomobject]@{ ServerAddresses = @($FixedDnsPrimary, $FixedDnsSecond) } }
-function Get-AdapterRegistryIPv4 {
-    [pscustomobject]@{ EnableDHCP = 0; IP = $testIp; Subnet = $FixedSubnetMask; Gateway = $testGw; DNS = "$FixedDnsPrimary,$FixedDnsSecond" }
-}
-function Get-WifiConnectionInfo { [pscustomobject]@{ SSID = $TargetWifiSSID; Connected = $true } }
-function Invoke-NativeCommandCP949 {
-    param($FilePath, $Arguments)
-    if ($FilePath -ne 'netsh.exe' -or $Arguments -notmatch '^interface ipv4 .* name=42 ') { throw 'Unexpected native command.' }
-    $script:nativeCalls.Add($Arguments)
-    [pscustomobject]@{ ExitCode = 0 }
-}
-function Disable-NetAdapter { $script:steps.Add('Disable') }
-function Enable-NetAdapter { $script:steps.Add('Enable') }
-function Start-Sleep { param([int]$Milliseconds, [int]$Seconds) $script:steps.Add("Wait:$Milliseconds/$Seconds") }
-function Read-Host { $script:answers.Dequeue() }
-
-$testNic = [pscustomobject]@{ ifIndex = 42; Name = 'Test Ethernet'; Status = 'Up' }
-$testIp = '192.0.2.42'
-$testGw = '192.0.2.1'
-$script:steps = New-Object System.Collections.Generic.List[string]
-$script:nativeCalls = New-Object System.Collections.Generic.List[string]
-$script:addressStates = New-Object System.Collections.Generic.Queue[string]
-Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp '0.0.0.0' -TargetGw $testGw -Detailed).Status 'Failed' 'IPv4 core rejects unspecified addresses'
-Assert-Equal $script:nativeCalls.Count 0 'Invalid IPv4 does not invoke a network command'
+# All network writes and ping requests are intercepted before exercising activation.
 & {
+    $testNic = [pscustomobject]@{ ifIndex = 42; Name = 'Test Ethernet'; Status = 'Up' }
+    $testIp = '192.0.2.42'
+    $testGw = '192.0.2.1'
+    $script:steps = [Collections.Generic.List[string]]::new()
+    $script:nativeCalls = [Collections.Generic.List[string]]::new()
+    $script:testAddress = [pscustomobject]@{ IPAddress = $testIp; PrefixLength = 24; AddressState = 'Preferred' }
+    $script:testActive = [pscustomobject]@{ Addresses = @($script:testAddress); Gateway = $testGw; Dns = @($FixedDnsPrimary,$FixedDnsSecond); IsDhcp = $false }
+    $script:testRegistry = [pscustomobject]@{ RegPath = 'fixture'; EnableDHCP = 0; IP = $testIp; Subnet = $FixedSubnetMask; Gateway = $testGw; DNS = "$FixedDnsPrimary,$FixedDnsSecond" }
+    function netsh.exe { throw 'Unexpected direct netsh execution.' }
+    function Get-AsanNetworkInterface {}
+    function Get-AsanDotNetIPv4 { $script:testActive }
+    function Get-AdapterRegistryIPv4 { $script:testRegistry }
+    function Get-AsanNetAdapter { $testNic }
+    function Get-WifiConnectionInfo { [pscustomobject]@{ SSID = $TargetWifiSSID; Connected = $true } }
+    function Invoke-NativeCommandCP949 {
+        param($FilePath, $Arguments)
+        if ($FilePath -ne 'netsh.exe' -or $Arguments -notmatch '^interface ipv4 .* name=42 ') { throw 'Unexpected native command.' }
+        $script:nativeCalls.Add($Arguments)
+        [pscustomobject]@{ ExitCode = 0 }
+    }
+    function Set-NetIPInterface { $script:steps.Add('TCPIP') }
+    function Get-NetIPAddress { $script:testAddress }
+    function Remove-NetIPAddress { throw 'Unexpected IPv4 removal.' }
+    function Get-NetRoute { [pscustomobject]@{ NextHop = $testGw } }
+    function Remove-NetRoute { throw 'Unexpected route removal.' }
+    function New-NetRoute { throw 'Unexpected route creation.' }
+    function New-NetIPAddress { throw 'Unexpected IPv4 creation.' }
+    function Set-NetIPAddress { throw 'Unexpected prefix update.' }
+    function Set-DnsClientServerAddress {
+        $script:steps.Add('TCPIP DNS')
+        if ($script:repairEngine -eq 'TCPIP') { $script:testActive.Dns = @($FixedDnsPrimary, $FixedDnsSecond) }
+    }
+    function Get-CimInstance { [pscustomobject]@{ InterfaceIndex = 42 } }
+    function Invoke-CimMethod {
+        param($InputObject, $MethodName, $Arguments)
+        if ($InputObject.InterfaceIndex -ne 42 -or -not $Arguments.Count) { throw 'Unexpected CIM fixture.' }
+        $script:steps.Add($MethodName)
+        if ($script:repairEngine -eq 'WMI' -and $MethodName -eq 'SetDNSServerSearchOrder') { $script:testActive.IsDhcp = $false }
+    }
+    function Set-ItemProperty {
+        param($LiteralPath, $Name, $Value, $Type)
+        if ($LiteralPath -ne 'fixture' -or -not $Type) { throw 'Unexpected registry write.' }
+        $script:steps.Add($Name)
+        if ($Name -eq 'NameServer') { $script:testRegistry.DNS = $Value }
+    }
     function Set-AsanAdapterEnabled {
         [CmdletBinding(SupportsShouldProcess)]
         param($Nic, $Enabled)
         if ($Nic.ifIndex -ne 42) { throw 'Unexpected adapter reset request' }
-        if ($PSCmdlet.ShouldProcess($Nic.Name, 'Record mock enable state')) {
-            $script:steps.Add([string]$Enabled)
-            if ($Enabled -and @($script:steps | Where-Object { $_ -eq 'True' }).Count -eq 1) { throw 'Transient enable failure' }
+        if (-not $PSCmdlet.ShouldProcess($Nic.Name, 'Record mock enable state')) { return }
+        $script:steps.Add([string]$Enabled)
+        if ($script:retryEnable -and $Enabled -and @($script:steps | Where-Object { $_ -eq 'True' }).Count -eq 1) {
+            throw 'Transient enable failure'
         }
+        $Nic.Status = if ($Enabled) { 'Up' } else { 'Disabled' }
     }
-    Assert-Equal (Reset-WiredAdapter -Nic $testNic) $true 'Reset recovers from a transient adapter enable failure'
-    Assert-Equal ($script:steps -join ',') 'False,Wait:1500/0,True,Wait:500/0,True' 'Reset retries the enable operation without disabling again'
-}
-foreach ($state in 'Preferred', 'Preferred', 'Preferred', 'Tentative', 'Duplicate') {
-    $script:addressStates.Enqueue($state)
-}
-Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -IsWifi $true) $false 'Tentative address is polled and duplicate IP fails verification'
+    function Start-Sleep {
+        param([int]$Milliseconds)
+        $script:steps.Add("Wait:$Milliseconds")
+        if ($script:testAddress.AddressState -eq 'Tentative') { $script:testAddress.AddressState = $script:nextAddressState }
+    }
 
-& {
-    function Set-NetIPInterface { throw 'CIM unavailable' }
-    function Get-NetIPAddress { throw 'CIM unavailable' }
-    function Get-NetIPConfiguration { throw 'CIM unavailable' }
-    function Get-DnsClientServerAddress { throw 'CIM unavailable' }
-    function Get-AsanDotNetIPv4 {
-        [pscustomobject]@{
-            Addresses = @([pscustomobject]@{ IPAddress = $testIp; SubnetMask = $FixedSubnetMask; AddressState = 'Preferred' })
-            Gateway = $testGw
-            Dns = @($FixedDnsPrimary, $FixedDnsSecond)
-        }
-    }
-    $script:nativeCalls.Clear()
-    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -IsWifi $true) $true 'CIM failure uses netsh apply and .NET active verification'
+    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp '0.0.0.0' -TargetGw $testGw -Detailed).Status 'Failed' 'IPv4 core rejects unspecified addresses'
+    Assert-Equal $script:nativeCalls.Count 0 'Invalid IPv4 does not invoke a network command'
+    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -Detailed).Status 'Active' 'Verified netsh settings short-circuit the remaining engines'
+    Assert-Equal $script:steps.Count 0 'Verified IPv4 requires no additional writes, resets or waits'
     Assert-Equal $script:nativeCalls.Count 4 'netsh applies IPv4 and both DNS servers by numeric index'
     Assert-Equal @($script:nativeCalls | Where-Object { $_ -match 'store=(?:active|persistent)$' }).Count 2 'netsh applies both policy stores'
-}
 
-$script:steps.Clear()
-$script:answers = New-Object System.Collections.Generic.Queue[string]
-$script:answers.Enqueue('B')
-function New-Object {
-    param([string]$TypeName)
-    if ($TypeName -ne 'System.Net.NetworkInformation.Ping') { throw "Unexpected object $TypeName" }
-    $ping = [pscustomobject]@{}
-    $ping | Add-Member ScriptMethod Send {
-        param($Address, $Timeout)
-        $script:steps.Add("Ping:$Address/$Timeout")
-        $status = if ($script:steps.Contains('Enable')) { 'Success' } else { 'TimedOut' }
-        [pscustomobject]@{ Status = $status }
+    $script:testAddress.AddressState = 'Tentative'
+    $script:nextAddressState = 'Duplicate'
+    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -IsWifi $true -Detailed).Status 'Duplicate' 'Address conflict is detected during adaptive polling'
+    Assert-Equal ($script:steps -join ',') 'Wait:250' 'Duplicate aborts after the first polling interval'
+    $script:steps.Clear()
+    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -Detailed).Status 'Duplicate' 'Existing Duplicate is detected on the first read'
+    Assert-Equal $script:steps.Count 0 'Existing Duplicate does not reset, wait or write through another engine'
+    $script:testAddress.AddressState = 'Tentative'
+    $script:nextAddressState = 'Preferred'
+    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -Detailed).Status 'Active' 'Preferred ends the adaptive poll immediately'
+    Assert-Equal ($script:steps -join ',') 'Wait:250' 'Preferred needs only the first interval'
+
+    $script:steps.Clear()
+    $script:repairEngine = 'TCPIP'
+    $script:testActive.Dns = @($FixedDnsSecond,$FixedDnsPrimary)
+    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -Detailed).Status 'Active' 'Reversed active DNS order falls back to NetTCPIP'
+    Assert-Equal ($script:steps -join ',') 'TCPIP,TCPIP DNS' 'Successful NetTCPIP skips WMI and registry writes'
+    $script:steps.Clear()
+    $script:repairEngine = 'WMI'
+    $script:testActive.IsDhcp = $true
+    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -Detailed).Status 'Active' 'Active DHCP mismatch triggers WMI even when registry matches'
+    Assert-Equal ($script:steps -join ',') 'TCPIP,TCPIP DNS,EnableStatic,SetGateways,SetDNSServerSearchOrder' 'WMI follows NetTCPIP and avoids a verified registry write'
+    $script:steps.Clear()
+    $script:repairEngine = 'Registry'
+    $script:testRegistry.DNS = "$FixedDnsSecond,$FixedDnsPrimary"
+    Assert-Equal (Set-AsanStaticIPv4 -Nic $testNic -TargetIp $testIp -TargetGw $testGw -Detailed).Status 'Active' 'Registry correction still needs active verification'
+    Assert-Equal ($script:steps -join ',') 'TCPIP,TCPIP DNS,EnableStatic,SetGateways,SetDNSServerSearchOrder,EnableDHCP,IPAddress,SubnetMask,DefaultGateway,NameServer' 'Registry is the last correction engine'
+
+    $script:steps.Clear()
+    $script:retryEnable = $true
+    Assert-Equal (Reset-WiredAdapter -Nic $testNic) $true 'Reset recovers from a transient adapter enable failure'
+    Assert-Equal ($script:steps -join ',') 'False,True,Wait:250,True' 'Reset polls state and retries enable only'
+    $script:retryEnable = $false
+
+    $script:pingBatch = [Collections.Generic.List[object]]::new()
+    function New-Object {
+        param([string]$TypeName)
+        if ($TypeName -ne 'System.Net.NetworkInformation.Ping') { throw "Unexpected object $TypeName" }
+        $ping = [pscustomobject]@{}
+        $ping | Add-Member ScriptMethod SendPingAsync {
+            param($Address, $Timeout)
+            $script:steps.Add("Ping:$Address/$Timeout")
+            $completion = [Threading.Tasks.TaskCompletionSource[object]]::new()
+            $script:pingBatch.Add($completion)
+            if ($script:pingBatch.Count -eq 3) {
+                for ($i = 2; $i -ge 0; $i--) {
+                    $status = if ($script:steps.Contains('True') -or $i -ne 1) { 'Success' } else { 'TimedOut' }
+                    $script:pingBatch[$i].SetResult([pscustomobject]@{ Status = $status })
+                }
+                $script:pingBatch.Clear()
+            }
+            $task = [pscustomobject]@{ Completion = $completion.Task }
+            $task | Add-Member ScriptMethod GetAwaiter { $this }
+            $task | Add-Member ScriptMethod GetResult {
+                if (-not $this.Completion.IsCompleted) { throw 'Await before dispatching all three pings.' }
+                $this.Completion.GetAwaiter().GetResult()
+            }
+            $task
+        }
+        $ping | Add-Member ScriptMethod Dispose { $script:steps.Add('Dispose') }
+        $ping
     }
-    $ping | Add-Member ScriptMethod Dispose {}
-    return $ping
+    $script:steps.Clear()
+    $answers = [Collections.Generic.Queue[string]]::new()
+    $answers.Enqueue('B')
+    function Read-Host { $answers.Dequeue() }
+    function Show-AsanActivationCard { $script:steps.Add('Card') }
+    $output = @(Invoke-AsanActivationCheck -Nic $testNic -IpAddress $testIp -Gateway $testGw 6>&1)
+    Assert-Equal $output[-1] $true 'One failed Ping triggers the retry and all Success passes after reset'
+    $pings = "Ping:$testGw/1000,Ping:$FixedDnsPrimary/1000,Ping:$BackupServerIp/1000,Dispose,Dispose,Dispose"
+    Assert-Equal ($script:steps -join ',') "$pings,Card,False,True,$pings" 'Each target is dispatched once at 1000 ms and all Ping objects are disposed'
+    $labels = @($output | Where-Object { $_ -match 'Ping (게이트웨이|DNS|백업서버)' } | ForEach-Object { "$_" -replace '^\s*Ping (\S+).+$','$1' })
+    Assert-Equal ($labels -join ',') '게이트웨이,DNS,백업서버,게이트웨이,DNS,백업서버' 'Ping output stays ordered even when tasks complete in reverse order'
 }
-function Show-AsanActivationCard { $script:steps.Add('Card') }
-Assert-Equal (Invoke-AsanActivationCheck -Nic $testNic -IpAddress $testIp -Gateway $testGw) $true 'B retries after ping failure'
-$pings = "Ping:$testGw/1000,Ping:$FixedDnsPrimary/1000,Ping:$BackupServerIp/1000"
-Assert-Equal ($script:steps -join ',') "$pings,Card,Disable,Wait:1500/0,Enable,Wait:0/4,$pings" 'One 1000 ms ping per target before and after reset'
-$script:steps.Clear()
-$script:steps.Add('Enable')
-Assert-Equal (Invoke-AsanActivationCheck -Nic $testNic -IpAddress $testIp -Gateway $testGw) $true 'Successful activation continues immediately'
-Assert-Equal ($script:steps -join ',') "Enable,$pings" 'Successful pings skip card and reset'
 
 & (Join-Path $PSScriptRoot 'test_winforms.ps1')
 Assert-Equal $? $true 'WinForms smoke suite passed'

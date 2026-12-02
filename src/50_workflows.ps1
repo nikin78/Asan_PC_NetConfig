@@ -41,8 +41,18 @@ function Get-PreferredOldAssetName {
 # [1] 백업 실행 (유선/무선, Wi-Fi SSID, DHCP 여부, 실제 서브넷 자동 감지 및 로컬 저장)
 # ============================================================================
 function Save-AsanNetworkBackup {
-    param($cur, $nc6, [string]$SaveDir)
+    param($cur, $nc6, [string]$SaveDir, $Inventory)
 
+    $devices = @(foreach ($nic in $Inventory.Devices) {
+        [pscustomobject]@{
+            Type = Get-AdapterConnectionType $nic
+            Name = [string]$nic.Name
+            Model = [string]$nic.InterfaceDescription
+            Status = [string]$nic.Status
+            Mac = [string]$nic.MacAddress
+            IsPrimary = $cur.AdapterIndex -gt 0 -and $nic.ifIndex -eq $cur.AdapterIndex
+        }
+    })
     $backupObj = [pscustomobject]@{
         SavedAt          = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
         ComputerName     = $cur.ComputerName
@@ -58,6 +68,11 @@ function Save-AsanNetworkBackup {
         DnsSecondary     = $FixedDnsSecond
         OldAdapter       = $cur.AdapterName
         OldMac           = $cur.MacAddress
+        OldAdapterModel  = [string]$cur.AdapterModel
+        OldAdapterMac    = [string]$cur.MacAddress
+        OldAdapterStatus = [string]$cur.LinkStatus
+        Adapters         = $devices
+        ExcludedAdapters = $Inventory.Excluded
         NetClientAssetId   = $nc6.NetClientAssetId
         NetClientEmpId     = $nc6.NetClientEmpId
         NetClientUserName  = $nc6.NetClientUserName
@@ -107,7 +122,8 @@ function Save-AsanNetworkBackup {
 }
 
 function Invoke-NetConfigBackup {
-    $cur     = Get-CurrentSystemNetInfo
+    $inventory = Get-AsanAdapterInventory -IncludeIPv4
+    $cur = Get-CurrentSystemNetInfo -Inventory $inventory
 
     Clear-Host
     Write-Host '==========================================================================' -ForegroundColor Cyan
@@ -176,7 +192,7 @@ function Invoke-NetConfigBackup {
     elseif ($locChoice -eq '3' -and $hasDriveD) { $saveDir = 'D:\' }
 
     try {
-        $namedFile = Save-AsanNetworkBackup -cur $cur -nc6 $nc6 -SaveDir $saveDir
+        $namedFile = Save-AsanNetworkBackup -cur $cur -nc6 $nc6 -SaveDir $saveDir -Inventory $inventory
     } catch {
         Write-Warning $_.Exception.Message
         return
@@ -274,7 +290,7 @@ function Invoke-AsanActivationCheck {
     param($Nic, [string]$IpAddress, [string]$Gateway, [string]$OldName, [string]$NewName, [switch]$ResetFirst)
     $wired = (Get-AdapterConnectionType -Nic $Nic) -eq 'WIRED'
     $passed = if ($ResetFirst) {
-        Restart-WiredAdapterAndTestActivation -Nic $Nic -Gateway $Gateway
+        Restart-WiredAdapterAndTestActivation -Nic $Nic -Gateway $Gateway -TargetIp $IpAddress
     } else {
         Test-AsanActivationPing -Gateway $Gateway
     }
@@ -288,7 +304,7 @@ function Invoke-AsanActivationCheck {
         if (-not $choice) { break }
         if ($choice -ieq $retryKey) {
             $passed = if ($wired) {
-                Restart-WiredAdapterAndTestActivation -Nic $Nic -Gateway $Gateway
+                Restart-WiredAdapterAndTestActivation -Nic $Nic -Gateway $Gateway -TargetIp $IpAddress
             } else {
                 Test-AsanActivationPing -Gateway $Gateway
             }
@@ -457,6 +473,7 @@ function Invoke-NetConfigRestore {
         Write-Host "   * 원본 작업그룹 : $targetWg" -ForegroundColor White
         Write-Host "   * 원본 IPv4주소 : $targetIp$(if ($wasDhcp) {'  (참고: 원본은 DHCP 자동할당 상태였음)'} else {''})" -ForegroundColor White
         Write-Host "   * 백업 연결방식 : $(if ($backupConnType -eq 'WIFI') {'무선 (Wi-Fi -> 복원 시 지정 SSID 무선망 설치·인증 선행!)'} else {'유선 (Ethernet)'})" -ForegroundColor $(if ($backupConnType -eq 'WIFI') {'Magenta'} else {'Cyan'})
+        if ($bData.OldAdapterModel) { Write-Host "   * 백업 모델명   : $($bData.OldAdapterModel)" -ForegroundColor White }
         Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkCyan
         $preferred = Get-PreferredOldAssetName -ComputerName $origOldName -NetClientAssetId $bData.NetClientAssetId
         if ($preferred -and $preferred -ne $origOldName -and -not (Test-AsanAssetName $origOldName).IsValidFormat) {
@@ -557,14 +574,9 @@ function Invoke-NetConfigRestore {
     }
 
     # 3단계: 대상 어댑터 자동 선택 및 적용 전 최종 확인/수정 루프 (5개 항목 수정 가능)
-    $selectedNic = Get-TargetNetAdapter -PreferredType $backupConnType
-    $missingWifiWarn = $false
-    if ($backupConnType -eq 'WIFI' -and (-not $selectedNic)) {
-        $missingWifiWarn = $true
-        $selectedNic = Get-TargetNetAdapter -PreferredType 'AUTO'
-    } elseif (-not $selectedNic) {
-        $selectedNic = Get-TargetNetAdapter -PreferredType 'AUTO'
-    }
+    $devices = @(Get-ValidAsanAdapter)
+    $selectedNic = Get-AsanBackupAdapterRecommendation -Devices $devices -ConnectionType $backupConnType -Model $bData.OldAdapterModel
+    $missingWifiWarn = $backupConnType -eq 'WIFI' -and (Get-AdapterConnectionType $selectedNic) -ne 'WIFI'
 
     while ($true) {
         if ($selectedNic) {

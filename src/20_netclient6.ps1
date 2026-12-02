@@ -118,7 +118,6 @@ function Get-NetClient6Info {
     $info = [ordered]@{}
     foreach ($key in $fields.Keys) { $info[$key] = '' }
 
-    $started = $null
     $processes = @()
     try {
         $current = [Diagnostics.Process]::GetCurrentProcess()
@@ -128,53 +127,31 @@ function Get-NetClient6Info {
             try { if ($process.SessionId -eq $sessionId) { $process } }
             catch { Write-Verbose $_.Exception.Message }
         })
-        if ($localProcesses.Count -eq 0) {
-            $exe = @(foreach ($folder in ${env:ProgramFiles(x86)}, $env:ProgramFiles) {
-                if ($folder) {
-                    $path = Join-Path $folder 'NetClient6\n6clientui.exe'
-                    if ([IO.File]::Exists($path)) { $path }
-                }
-            })[0]
-            if (-not $exe) { return [pscustomobject]$info }
-        }
+        if ($localProcesses.Count -eq 0) { return [pscustomobject]$info }
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        if ($localProcesses.Count -eq 0) {
-            $started = Start-Process -FilePath $exe -PassThru -ErrorAction Stop
-            $localProcesses = @($started)
-            $processes += $started
-        }
         $bestScore = 0
-        do {
-            foreach ($process in $localProcesses) {
+        foreach ($process in $localProcesses) {
+            if ($clock.ElapsedMilliseconds -ge 5000) { break }
+            try {
+                $process.Refresh()
+                if ($process.HasExited -or $process.MainWindowHandle -eq [IntPtr]::Zero) { continue }
+                Initialize-Nc6Win32Probe
                 $remaining = 5000 - $clock.ElapsedMilliseconds
                 if ($remaining -le 0) { break }
-                try {
-                    $process.Refresh()
-                    if ($process.HasExited -or $process.MainWindowHandle -eq [IntPtr]::Zero) { continue }
-                    Initialize-Nc6Win32Probe
-                    $remaining = 5000 - $clock.ElapsedMilliseconds
-                    if ($remaining -le 0) { break }
-                    $values = [Nc6Win32Probe]::ReadControls($process.MainWindowHandle, [int[]]@($fields.Values), [int]$remaining)
-                } catch { Write-Verbose $_.Exception.Message; continue }
-                $score = @($values.Values | Where-Object { $_ }).Count
-                if ($values.ContainsKey(1070) -and $values[1070]) { $score += $fields.Count }
-                if ($values.ContainsKey(1050) -and $values[1050]) { $score += $fields.Count }
-                if ($score -le $bestScore) { continue }
-                $bestScore = $score
-                foreach ($key in $fields.Keys) {
-                    $info[$key] = if ($values.ContainsKey($fields[$key])) { $values[$fields[$key]] } else { '' }
-                }
+                $values = [Nc6Win32Probe]::ReadControls($process.MainWindowHandle, [int[]]@($fields.Values), [int]$remaining)
+            } catch { Write-Verbose $_.Exception.Message; continue }
+            $score = @($values.Values | Where-Object { $_ }).Count
+            if ($values.ContainsKey(1070) -and $values[1070]) { $score += $fields.Count }
+            if ($values.ContainsKey(1050) -and $values[1050]) { $score += $fields.Count }
+            if ($score -le $bestScore) { continue }
+            $bestScore = $score
+            foreach ($key in $fields.Keys) {
+                $info[$key] = if ($values.ContainsKey($fields[$key])) { $values[$fields[$key]] } else { '' }
             }
-            $remaining = 5000 - $clock.ElapsedMilliseconds
-            if (-not $started -or $started.HasExited -or ($info.NetClientAssetId -and $info.NetClientEmpId) -or $remaining -le 0) { break }
-            Start-Sleep -Milliseconds ([int][Math]::Min(150, $remaining))
-        } while ($clock.ElapsedMilliseconds -lt 5000)
+        }
     } catch {
         Write-Verbose "NetClient6 조회 실패: $($_.Exception.Message)"
     } finally {
-        if ($started) {
-            try { [void]$started.CloseMainWindow() } catch { Write-Verbose $_.Exception.Message }
-        }
         foreach ($process in $processes) { $process.Dispose() }
     }
     return [pscustomobject]$info

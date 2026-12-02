@@ -23,10 +23,34 @@ public static class AsanDesktopDpi
     [Windows.Forms.Application]::EnableVisualStyles()
 }
 
+function Hide-AsanGuiConsole {
+    try {
+        if (-not ('AsanGuiConsole' -as [type])) {
+            $compiler = [CodeDom.Compiler.CompilerParameters]::new()
+            $compiler.CompilerOptions = '/langversion:5'
+            Add-Type -CompilerParameters $compiler -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class AsanGuiConsole
+{
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetConsoleWindow();
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr window, int command);
+}
+'@
+        }
+        $window = [AsanGuiConsole]::GetConsoleWindow()
+        if ($window -ne [IntPtr]::Zero) { [void][AsanGuiConsole]::ShowWindow($window, 0) }
+    } catch { Write-Verbose $_.Exception.Message }
+}
+
 function Show-AsanGuiFatalError {
     param([string]$Message)
     [Console]::Error.WriteLine($Message)
-    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) { return }
+    if (-not [Environment]::UserInteractive) { return }
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         [void][Windows.Forms.MessageBox]::Show($Message, 'Asan PC NetConfig', 'OK', 'Error')
@@ -447,10 +471,15 @@ function Add-AsanUiBackupTab {
     $ui = $script:AsanGui
     $page = Add-AsanUiTab '1. 기존 PC 백업'
     $body = New-AsanUiTable 2 @(-100,40) @(-53,-47)
-    $left = New-AsanUiCard 1 @(30,-100) @(-100)
-    $left.Controls.Add((New-AsanUiLabel '현재 PC와 NetClient6 설정' -Bold),0,0)
-    $ui.Preview = New-AsanUiGrid @('항목','현재 값') @(156,0)
-    $left.Controls.Add($ui.Preview,0,1)
+    $left = New-AsanUiCard 1 @(30,32,-100) @(-100)
+    $left.Controls.Add((New-AsanUiLabel '백업 기준 물리 어댑터' -Bold),0,0)
+    $ui.BackupAdapter = New-AsanUiInput -Choice
+    $ui.BackupAdapter.AccessibleName = '백업 기준 물리 어댑터'
+    $ui.BackupAdapter.DisplayMember = 'Label'
+    $ui.BackupAdapter.Add_SelectionChangeCommitted({ Start-AsanUiBackupAdapterRead })
+    $left.Controls.Add($ui.BackupAdapter,0,1)
+    $ui.Preview = New-AsanUiGrid @('항목','현재 PC 및 NetClient6') @(156,0)
+    $left.Controls.Add($ui.Preview,0,2)
     $body.Controls.Add($left,0,0)
 
     $right = New-AsanUiCard 1 @(30,-100,26,36) @(-100)
@@ -487,7 +516,7 @@ function Add-AsanUiRestoreTab {
     $ui = $script:AsanGui
     $page = Add-AsanUiTab '2. 새 PC 복원 및 수정'
     $body = New-AsanUiTable 2 @(-100) @(-51,-49)
-    $source = New-AsanUiCard 2 @(28,34,28,34,27,34,-100) @(-100,112)
+    $source = New-AsanUiCard 2 @(28,34,28,34,27,34,-100,36) @(-100,112)
     $source.Controls.Add((New-AsanUiStepHeading '1단계' '복원 원본 및 자산 확인'),0,0)
     $source.SetColumnSpan($source.GetControlFromPosition(0,0),2)
     $ui.BackupFiles = New-AsanUiInput -Choice
@@ -520,6 +549,15 @@ function Add-AsanUiRestoreTab {
     $ui.RestoreMatch = $summary.Text
     $source.Controls.Add($summary.Panel,0,6)
     $source.SetColumnSpan($summary.Panel,2)
+    $wifiButtons = New-AsanUiFlow -Right
+    $wifiButtons.Padding = [Windows.Forms.Padding]::new(0, 3, 0, 0)
+    $ui.WifiSetupButton = New-AsanUiButton 'Wi-Fi 자동설정 실행' { Start-AsanUiWifiSetup }
+    $ui.WifiCopyId = New-AsanUiButton '사번 복사' { Copy-AsanUiText $script:AsanGui.BackupSource.Data.NetClientEmpId }
+    $ui.WifiCopyId.Visible = $false
+    $wifiButtons.Controls.Add($ui.WifiSetupButton)
+    $wifiButtons.Controls.Add($ui.WifiCopyId)
+    $source.Controls.Add($wifiButtons,0,7)
+    $source.SetColumnSpan($wifiButtons,2)
     $body.Controls.Add($source,0,0)
 
     $target = New-AsanUiCard 2 @(28,31,31,31,31,31,29,24,-100,36) @(103,-100)

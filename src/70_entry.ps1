@@ -7,6 +7,7 @@ try {
     if ($runConsole) {
         Start-AsanConsole
     } else {
+        Hide-AsanGuiConsole
         Write-Host "[기동] Asan PC NetConfig $AppVersion GUI 준비"
         $definitions = @($MyInvocation.MyCommand.ScriptBlock.Ast.EndBlock.Statements | Where-Object {
             $_ -is [Management.Automation.Language.FunctionDefinitionAst]

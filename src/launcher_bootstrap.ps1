@@ -270,8 +270,7 @@ function Invoke-AsanLauncher {
                 FilePath = $hostPath; Verb = 'RunAs'; WorkingDirectory = $env:SystemRoot; ErrorAction = 'Stop'
                 ArgumentList = '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-EncodedCommand', $encoded
             }
-            # The original batch hands off to the elevated supervisor, which
-            # owns the new console, waits for the application and cleans up.
+            if (-not $cli) { $elevation.WindowStyle = 'Hidden' }
             Start-Process @elevation
         } catch { throw "UAC elevation failed or was cancelled: $($_.Exception.Message)" }
         return 0

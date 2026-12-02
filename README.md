@@ -9,7 +9,7 @@ Windows PC 교체 전후에 네트워크와 자산 정보를 백업하고 복원
 ## 빠른 시작
 
 1. [Releases](https://github.com/nikin78/asan_pc_netconfig/releases/latest)에서 버전이 붙은 배치 파일을 받습니다.
-2. `Asan_PC_NetConfig_v0.9.3.bat`를 더블클릭하고 관리자 권한 요청을 승인합니다. GUI 작업 로그는 함께 열린 콘솔에서 볼 수 있습니다.
+2. `Asan_PC_NetConfig_v0.9.3.bat`를 더블클릭하고 관리자 권한 요청을 승인합니다. GUI 작업 로그는 창 아래쪽의 **상세 로그 보기**에서 확인할 수 있습니다.
 3. 대화형 CLI는 명령 프롬프트에서 `Asan_PC_NetConfig_v0.9.3.bat --cli`로 실행합니다.
 
 ![합성 샘플 PC를 사용한 Asan PC NetConfig 백업 화면 예시](docs/images/gui_overview.svg)

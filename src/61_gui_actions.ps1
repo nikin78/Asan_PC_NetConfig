@@ -4,24 +4,37 @@ param()
 
 # Network and file operations run in an STA runspace. Controls stay on the UI thread.
 function Get-AsanGuiSnapshot {
-    param([switch]$LoadDb)
+    param([switch]$LoadDb, [string]$BackupGuid, [string]$WifiGuid)
     if ($LoadDb) {
         Write-Host '[DB] 자산 목록 로드'
         Import-AsanAssetDB
         Write-Host "[DB] $script:DbStatusText"
     }
-    $devices = @(Get-ValidAsanAdapter -TypeFilter ALL)
-    $info = Get-CurrentSystemNetInfo -UseConfiguredGatewayOnly
-    $wifi = @($devices | Where-Object { (Get-AdapterConnectionType $_) -eq 'WIFI' })[0]
-    $wired = @($devices | Where-Object { (Get-AdapterConnectionType $_) -eq 'WIRED' })[0]
+    $inventory = Get-AsanAdapterInventory -IncludeIPv4
+    $devices = $inventory.Devices
+    $primary = Get-TargetNetAdapter -Inventory $inventory
+    $wifi = @($devices | Where-Object { $WifiGuid -and $_.InterfaceGuid -eq $WifiGuid -and (Get-AdapterConnectionType $_) -eq 'WIFI' })[0]
+    if (-not $wifi) {
+        $wifi = if ((Get-AdapterConnectionType $primary) -eq 'WIFI') { $primary }
+            else { Get-TargetNetAdapter -Inventory $inventory -PreferredType 'WIFI' }
+    }
+    $wired = Get-TargetNetAdapter -Inventory $inventory -PreferredType 'WIRED'
     $wifiStatus = if ($wifi) { Get-WifiConnectionInfo -Nic $wifi }
+    $info = Get-CurrentSystemNetInfo -CustomNic $primary -Inventory $inventory -UseConfiguredGatewayOnly `
+        -WifiStatus $(if ($primary -and $primary.ifIndex -eq $wifi.ifIndex) { $wifiStatus })
+    $backupNic = @($devices | Where-Object { $BackupGuid -and $_.InterfaceGuid -eq $BackupGuid })[0]
+    $backupInfo = if ($backupNic -and $backupNic.ifIndex -ne $primary.ifIndex) {
+        Get-CurrentSystemNetInfo -CustomNic $backupNic -Inventory $inventory -ComputerInfo $info -UseConfiguredGatewayOnly `
+            -WifiStatus $(if ($backupNic.ifIndex -eq $wifi.ifIndex) { $wifiStatus })
+    } else { $info }
     $locations = @(
         [pscustomobject]@{ Label = '바탕화면'; Path = [Environment]::GetFolderPath('DesktopDirectory') }
         [pscustomobject]@{ Label = 'C:\'; Path = 'C:\' }
         [pscustomobject]@{ Label = 'D:\'; Path = 'D:\' }
     )
     [pscustomobject]@{
-        Info = $info; Devices = $devices; Wired = $wired; Wifi = $wifi; WifiStatus = $wifiStatus
+        Info = $info; Devices = $devices; Wired = $wired; Wifi = $wifi; WifiStatus = $wifiStatus; ExcludedAdapters = $inventory.Excluded
+        BackupInfo = $backupInfo
         NetClient = Get-NetClient6Info
         Backups = @(Get-AsanBackupJsonFile | Sort-Object LastWriteTime -Descending)
         Locations = @($locations | Where-Object { (Test-FixedAssetDbPath $_.Path) -and [IO.Directory]::Exists($_.Path) })
@@ -73,7 +86,7 @@ function Get-AsanGuiJobAdapter {
 }
 
 function Get-AsanGuiLinkGate {
-    param($Job, [switch]$PrepareWifi, [switch]$Reconnect, [string]$Installer, [switch]$WaitForWifi)
+    param($Job, [switch]$PrepareWifi, [switch]$Reconnect, [string]$Installer, [switch]$WaitForWifi, [int]$WifiWaitSeconds = 12)
     $nic = Get-AsanGuiJobAdapter $Job
     if ($Job.Type -eq 'WIRED') {
         $status = if ($nic.Status -eq 'Up') { 'Ready' } elseif ($nic.Status -eq 'Disconnected') { 'Cable' } else { 'Down' }
@@ -85,13 +98,7 @@ function Get-AsanGuiLinkGate {
     if ($PrepareWifi) { $nic = Initialize-AsanWifiAdapter -WifiNic $nic }
     if (-not $nic) { throw '무선 어댑터를 다시 찾을 수 없습니다.' }
     if ($Installer) {
-        if ([IO.Path]::GetFileName($Installer) -ine '자동설정.exe' -or -not [IO.File]::Exists($Installer)) {
-            throw '읽을 수 있는 자동설정.exe를 선택하세요.'
-        }
-        $process = Start-Process -FilePath $Installer -Wait -PassThru -ErrorAction Stop
-        try {
-            if ($process.ExitCode -ne 0) { throw "자동설정.exe 종료 코드 $($process.ExitCode)" }
-        } finally { $process.Dispose() }
+        Invoke-AsanWifiSetup -Path $Installer -Confirm:$false
         $Reconnect = $true
     }
     if ($Reconnect) {
@@ -104,11 +111,12 @@ function Get-AsanGuiLinkGate {
         if ($wifi.Connected -and $wifi.SSID -ieq $TargetWifiSSID) {
             return [pscustomobject]@{ Status = 'Ready'; Link = $wifi.SSID }
         }
-        if (-not $WaitForWifi -or $watch.Elapsed.TotalSeconds -ge 12) { break }
-        Start-Sleep -Seconds 2
+        $remaining = 1000 * $WifiWaitSeconds - $watch.ElapsedMilliseconds
+        if (-not $WaitForWifi -or $remaining -le 0) { break }
+        Start-Sleep -Milliseconds ([int][Math]::Min(750, $remaining))
         $nic = Get-AsanGuiJobAdapter $Job
     } while ($true)
-    $setup = if ($PrepareWifi) { Find-AsanWifiSetupExe }
+    $setup = if ($PrepareWifi -and -not $Installer) { Find-AsanWifiSetupExe -AllowProfile }
     [pscustomobject]@{ Status = 'Wifi'; Link = [string]$wifi.SSID; Setup = $setup }
 }
 
@@ -144,42 +152,26 @@ function Invoke-AsanGuiActivation {
         $name = if ($info.PendingName) { $info.PendingName } else { $info.ComputerName }
         $report = Get-AsanActivationReport -Nic $nic -IpAddress $info.IPAddress -OldName $info.ComputerName -NewName $name
     }
-    if ($Reset -and (Reset-WiredAdapter -Nic $nic)) { Start-Sleep -Seconds 4 }
+    if ($Reset) {
+        $target = if ($Job) { $Job.IP } else { $info.IPAddress }
+        $resetOk = Reset-WiredAdapter -Nic $nic -TargetIp $target
+    } else { $resetOk = $true }
     $verified = $true
     if ($Job) {
         $nic = Get-AsanGuiJobAdapter $Job
-        $reg = Get-AdapterRegistryIPv4 -Nic $nic
-        $active = Get-CurrentSystemNetInfo -CustomNic $nic -UseConfiguredGatewayOnly
-        $addresses = @()
-        try {
-            $addresses = @(Get-NetIPAddress -InterfaceIndex $Job.Index -AddressFamily IPv4 -ErrorAction Stop)
-        } catch {
-            $fallback = Get-AsanDotNetIPv4 -Nic $nic
-            if ($fallback) { $addresses = @($fallback.Addresses) }
-        }
-        $address = @($addresses | Where-Object { $_.IPAddress -eq $Job.IP })[0]
-        if ($address -and $address.AddressState -eq 'Duplicate') {
+        $check = Get-AsanIPv4Verification -Nic $nic -TargetIp $Job.IP -TargetGw $gateway
+        if ($check.Duplicate) {
             return [pscustomobject]@{ Passed = $false; Report = $report; Status = 'Duplicate'; Type = $Job.Type }
-        }
-        $dns = @()
-        try {
-            $dns = @((Get-DnsClientServerAddress -InterfaceIndex $Job.Index -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses)
-        } catch {
-            $fallbackDns = Get-AsanDotNetIPv4 -Nic $nic
-            if ($fallbackDns) { $dns = @($fallbackDns.Dns) }
         }
         $wifiOk = if ($Job.Type -eq 'WIFI') {
             $wifiInfo = Get-WifiConnectionInfo -Nic $nic
             $wifiInfo.Connected -and ($wifiInfo.SSID -ieq $TargetWifiSSID)
         } else { $true }
-        $verified = ($nic.Status -eq 'Up' -and $wifiOk -and
-            $null -ne $address -and $address.AddressState -eq 'Preferred' -and $active.ActualSubnetMask -eq $FixedSubnetMask -and
-            $active.Gateway -eq $gateway -and $dns -contains $FixedDnsPrimary -and $dns -contains $FixedDnsSecond -and
-            (Test-RegistryMatchesTarget -RegObj $reg -TargetIp $Job.IP -TargetGw $gateway))
+        $verified = ($nic.Status -eq 'Up' -and $wifiOk -and $check.Active -and $check.Persistent)
     }
-    $ping = Test-AsanActivationPing -Gateway $gateway
-    $status = if ($verified) { 'Active' } else { 'Failed' }
-    [pscustomobject]@{ Passed = ($verified -and $ping); Report = $report; Status = $status; Type = Get-AdapterConnectionType $nic }
+    $passed = $resetOk -and $verified -and (Test-AsanActivationPing -Gateway $gateway)
+    $status = if ($resetOk -and $verified) { 'Active' } else { 'Failed' }
+    [pscustomobject]@{ Passed = $passed; Report = $report; Status = $status; Type = Get-AdapterConnectionType $nic }
 }
 
 function New-AsanGuiWorker {
@@ -369,7 +361,11 @@ function Show-AsanUiMissingConfig {
 function Show-AsanUiError {
     param($Failure)
     $ui = $script:AsanGui
-    if ($ui.RestoreJob) { $ui.RestoreJob = $null; $ui.RestoreProgress = '작업이 중단되었습니다. 상태 확인 후 다시 시도하세요.' }
+    if ($ui.RestoreJob -or $ui.WifiSetupJob) {
+        $ui.RestoreJob = $ui.WifiSetupJob = $null
+        $ui.WifiAuthenticating = $false
+        $ui.RestoreProgress = '작업이 중단되었습니다. 상태 확인 후 다시 시도하세요.'
+    }
     Set-AsanUiStatus $Failure.Exception.Message -Tone Error -Log
     Sync-AsanUiAction
     [void][Windows.Forms.MessageBox]::Show($ui.Form,$Failure.Exception.Message,'작업을 완료하지 못했습니다','OK','Error')
@@ -417,10 +413,14 @@ function Sync-AsanUiAction {
     Set-AsanUiButtonState $ui.Apply $invalid
     Set-AsanUiButtonState $ui.Refresh $restoreLock
     Set-AsanUiButtonState $ui.Scan $restoreLock
+    Set-AsanUiButtonState $ui.WifiSetupButton $(if ($restoreLock) { $restoreLock } elseif (-not $ui.Wifi) { '무선 어댑터를 장착하고 재탐색하세요.' })
+    $ui.WifiCopyId.Visible = [bool]($ui.WifiAuthenticating -and $ui.BackupSource.Data.NetClientEmpId)
     Set-AsanUiButtonState $ui.MatchAsset $(if ($restoreLock) { $restoreLock } else { $notReady })
     Set-AsanUiButtonState $ui.BrowseBackup $(if ($restoreLock) { $restoreLock } else { $notReady })
     Set-AsanUiButtonState $ui.SaveBackup $(if ($busy) { $busy } elseif ($notReady) { $notReady }
+        elseif (-not $ui.BackupInfo) { '백업 기준 어댑터 정보를 확인하세요.' }
         elseif (-not $ui.SaveLocation.SelectedItem) { '쓰기 가능한 고정 로컬 디스크를 선택하세요.' })
+    $ui.BackupAdapter.Enabled = -not $busy -and $ui.BackupAdapter.Items.Count -gt 1
     Set-AsanUiButtonState $ui.UpdateDb $restoreLock
     Set-AsanUiButtonState $ui.ClearSearch $(if (-not $ui.Search.Text) { '검색어를 입력하면 지울 수 있습니다.' })
     Set-AsanUiButtonState $ui.Reset $(if ($restoreLock) { $restoreLock } elseif (-not $ui.Wired) { '유선 어댑터를 장착하고 새로고침하세요.' })
@@ -602,39 +602,71 @@ function Set-AsanUiBackupList {
     Set-AsanUiComboItem $ui.BackupFiles $choices $pick
 }
 
+function Get-AsanUiAdapterChoice {
+    param($Devices)
+    foreach ($nic in $Devices) {
+        $type = Get-AdapterConnectionType $nic
+        $mode = if ($type -eq 'WIFI') { '무선' } else { '유선' }
+        $model = if ($nic.InterfaceDescription) { $nic.InterfaceDescription } else { '모델 확인 불가' }
+        [pscustomobject]@{ Label = "[$mode] $($nic.Name) · $model · $(Get-AsanUiLinkLabel $nic.Status)"; Type = $type; Nic = $nic }
+    }
+}
+
 function Set-AsanUiAdapterChoice {
     param($Devices, [switch]$PreferBackup)
     $ui = $script:AsanGui
     $combo = $ui.Fields.Adapter
-    $chosen = if (-not $PreferBackup -and $combo.SelectedItem) { ([string]$combo.SelectedItem.Nic.InterfaceGuid).Trim('{}') }
-    $options = @(foreach ($nic in $Devices) {
-        $type = Get-AdapterConnectionType $nic
-        $mode = if ($type -eq 'WIFI') { '무선' } else { '유선' }
-        [pscustomobject]@{ Label = "$($nic.Name)  ·  $mode $(Get-AsanUiLinkLabel $nic.Status)"; Type = $type; Nic = $nic }
-    })
-    $pick = -1
-    if ($options.Count) {
-        $pick = 0
-        for ($i = 0; $i -lt $options.Count; $i++) {
-            $option = $options[$i]
-            if (($chosen -and ([string]$option.Nic.InterfaceGuid).Trim('{}') -ieq $chosen) -or (-not $chosen -and $option.Type -eq $ui.PreferredType)) {
-                $pick = $i
-                break
-            }
-        }
+    $guid = $combo.SelectedItem.Nic.InterfaceGuid
+    $selected = if (-not $PreferBackup -and $guid) { @($Devices | Where-Object InterfaceGuid -eq $guid)[0] }
+    if (-not $selected) {
+        $selected = Get-AsanBackupAdapterRecommendation -Devices $Devices -ConnectionType $ui.PreferredType -Model $ui.PreferredModel
     }
+    $options = @(Get-AsanUiAdapterChoice $Devices)
+    $pick = if ($selected) { [array]::IndexOf([object[]]$options.Nic, $selected) } else { -1 }
     Set-AsanUiComboItem $combo $options $pick
 }
 
+function Read-AsanGuiBackupAdapter {
+    param($Job, $ComputerInfo)
+    $nic = Get-AsanGuiJobAdapter $Job
+    Get-CurrentSystemNetInfo -CustomNic $nic -ComputerInfo $ComputerInfo -UseConfiguredGatewayOnly
+}
+
+function Start-AsanUiBackupAdapterRead {
+    $ui = $script:AsanGui
+    $nic = $ui.BackupAdapter.SelectedItem.Nic
+    if ($ui.Active -or -not $nic) { return }
+    $ui.BackupInfo = $null
+    $ui.Preview.Rows.Clear()
+    Start-AsanUiTask '선택한 백업 어댑터의 IPv4 설정을 읽는 중입니다.' 'Read-AsanGuiBackupAdapter' @{
+        Job = @{ Index = [int]$nic.ifIndex; Guid = $nic.InterfaceGuid }
+        ComputerInfo = $ui.Info
+    } {
+        param($result)
+        $script:AsanGui.BackupInfo = $result
+        Set-AsanUiBackupPreview
+        Set-AsanUiStatus '백업 기준 어댑터를 변경했습니다.' -Log
+    }
+}
+
 function Start-AsanUiRefresh {
-    if ($script:AsanGui.Active -or $script:AsanGui.RestoreJob) { return }
-    $first = -not $script:AsanGui.Info
-    Start-AsanUiTask 'PC, 어댑터 및 백업 목록을 확인하는 중입니다.' 'Get-AsanGuiSnapshot' @{ LoadDb = $first } {
+    param([string]$WifiGuid, [string]$Status)
+    $ui = $script:AsanGui
+    if ($ui.Active -or $ui.RestoreJob) { return }
+    $ui.RefreshStatus = $Status
+    Start-AsanUiTask 'PC, 어댑터 및 백업 목록을 확인하는 중입니다.' 'Get-AsanGuiSnapshot' @{
+        LoadDb = (-not $ui.Info); BackupGuid = $ui.BackupAdapter.SelectedItem.Nic.InterfaceGuid; WifiGuid = $WifiGuid
+    } {
         param($result)
         $ui = $script:AsanGui
         $initial = -not $ui.Info
         $ui.Info = $result.Info
+        $ui.BackupInfo = if ($result.BackupInfo) { $result.BackupInfo } else { $result.Info }
+        $ui.ExcludedAdapters = $result.ExcludedAdapters
         $ui.Devices = $result.Devices
+        $choices = @(Get-AsanUiAdapterChoice $ui.Devices)
+        $selected = @($choices | Where-Object { $_.Nic.ifIndex -eq $ui.BackupInfo.AdapterIndex })[0]
+        Set-AsanUiComboItem $ui.BackupAdapter $choices ([array]::IndexOf($choices, $selected))
         $ui.Wired = $result.Wired
         $ui.Wifi = $result.Wifi
         $ui.NetClient = $result.NetClient
@@ -660,7 +692,8 @@ function Start-AsanUiRefresh {
                 }
             }
         }
-        Set-AsanUiStatus 'PC 상태를 확인했습니다.' -Log
+        $status = if ($ui.RefreshStatus) { $ui.RefreshStatus } else { 'PC 상태를 확인했습니다.' }
+        Set-AsanUiStatus $status -Log
     }
 }
 
@@ -689,11 +722,12 @@ function Format-AsanUiAssetRecord {
 
 function Set-AsanUiBackupPreview {
     $ui = $script:AsanGui
-    $pc = $ui.Info
+    $pc = $ui.BackupInfo
     $nc = $ui.NetClient
     $ui.Preview.Rows.Clear()
     $values = [ordered]@{
-        '컴퓨터 이름' = $pc.ComputerName; '작업그룹' = $pc.Workgroup; '어댑터' = $pc.AdapterName; 'Wi-Fi SSID' = $pc.WifiSSID
+        '컴퓨터 이름' = $pc.ComputerName; '작업그룹' = $pc.Workgroup; '어댑터' = $pc.AdapterName; '하드웨어 모델' = $pc.AdapterModel
+        'Wi-Fi SSID' = $pc.WifiSSID; '활성 DNS' = $pc.ActiveDns -join ' / '
         'IPv4' = $pc.IPAddress; '게이트웨이' = $pc.Gateway; '서브넷' = $pc.ActualSubnetMask
         'IPv4 할당' = $(if ($pc.IsDHCP) { 'DHCP' } else { '고정' }); '아산 표준 DNS' = $(if ($FixedDnsPrimary -and $FixedDnsSecond) { "$FixedDnsPrimary / $FixedDnsSecond" } else { '미설정' })
         '관리번호 1070' = $nc.NetClientAssetId; '사용부서 1085' = $nc.NetClientDept; '설치장소 1087' = $nc.NetClientLocation
@@ -701,9 +735,17 @@ function Set-AsanUiBackupPreview {
         '부서명 1053' = $nc.NetClientUserDept; 'IP 1055' = $nc.NetClientIP; '서브넷 1057' = $nc.NetClientSubnet
         '게이트웨이 1059' = $nc.NetClientGateway; 'DNS 1061' = $nc.NetClientDns; '장비번호 1063' = $nc.NetClientEquipId
     }
+    if ($ui.ExcludedAdapters) {
+        foreach ($category in @(@('Bluetooth','블루투스'), @('Virtual','가상'), @('VPN','VPN'), @('Other','기타'))) {
+            $group = $ui.ExcludedAdapters.($category[0])
+            $names = if ($group.Count) { " · $($group.Names -join ', ')" }
+            $values["제외된 $($category[1])"] = "$($group.Count)개$names"
+        }
+    }
     foreach ($entry in $values.GetEnumerator()) {
         $value = if ($entry.Value) { [string]$entry.Value } else { '—' }
-        [void]$ui.Preview.Rows.Add([object[]]@($entry.Key, $value))
+        $row = $ui.Preview.Rows.Add([object[]]@($entry.Key, $value))
+        $ui.Preview.Rows[$row].Cells[1].ToolTipText = $value
     }
     $old = Get-PreferredOldAssetName $pc.ComputerName $nc.NetClientAssetId
     $ui.BackupDbMatch = Find-AssetRecord $old $pc.IPAddress
@@ -722,11 +764,14 @@ function Set-AsanUiBackupMatch {
 
 function Save-AsanUiBackup {
     $ui = $script:AsanGui
-    if ($ui.Active -or -not $ui.Info -or -not $ui.SaveLocation.SelectedItem) { return }
+    if ($ui.Active -or -not $ui.BackupInfo -or -not $ui.SaveLocation.SelectedItem) { return }
     $folder = $ui.SaveLocation.SelectedItem.Path
-    $path = Join-Path $folder "AsanNetBackup_$($ui.Info.ComputerName)($($ui.Info.IPAddress)).json"
+    $path = Join-Path $folder "AsanNetBackup_$($ui.BackupInfo.ComputerName)($($ui.BackupInfo.IPAddress)).json"
     if ([IO.File]::Exists($path) -and -not (Confirm-AsanUi '백업 덮어쓰기' "선택한 위치의 기존 백업을 덮어쓸까요?$([Environment]::NewLine)$path")) { return }
-    Start-AsanUiTask '로컬 백업을 저장하는 중입니다.' 'Save-AsanNetworkBackup' @{ cur = $ui.Info; nc6 = $ui.NetClient; SaveDir = $folder } {
+    Start-AsanUiTask '로컬 백업을 저장하는 중입니다.' 'Save-AsanNetworkBackup' @{
+        cur = $ui.BackupInfo; nc6 = $ui.NetClient; SaveDir = $folder
+        Inventory = @{ Devices = $ui.Devices; Excluded = $ui.ExcludedAdapters }
+    } {
         param($saved)
         Set-AsanUiStatus "백업 저장 완료 · $saved" -Log
         Start-AsanUiTask '저장된 백업 목록을 갱신하는 중입니다.' 'Get-AsanGuiBackupList' @{} {
@@ -797,7 +842,10 @@ function Initialize-AsanUiRestoreField {
     $ui = $script:AsanGui
     $data = if ($ui.BackupSource) { $ui.BackupSource.Data } else { $ui.Info }
     $ui.RestoreProgress = ''
-    $ui.PreferredType = if ($data.ConnectionType -eq 'WIFI' -or $data.OldAdapter -match '(?i)wi-?fi|wireless|wlan|무선') { 'WIFI' } else { 'WIRED' }
+    $ui.PreferredType = if ($data.ConnectionType -in 'WIFI', 'WIRED') { ([string]$data.ConnectionType).ToUpperInvariant() }
+        elseif ($data.OldAdapter -match '(?i)wi-?fi|wireless|wlan|무선') { 'WIFI' }
+        else { 'WIRED' }
+    $ui.PreferredModel = [string]$data.OldAdapterModel
     $ui.RestoreOldName = Get-PreferredOldAssetName $data.ComputerName $data.NetClientAssetId
     $ui.Lookup.Text = if (([string]$data.ComputerName).Trim().TrimEnd('_') -eq $ui.RestoreOldName) { [string]$data.ComputerName } else { [string]$ui.RestoreOldName }
     $ui.Fields.Group.Text = if ($data.Workgroup) { [string]$data.Workgroup } else { 'WORKGROUP' }
@@ -866,7 +914,9 @@ function Set-AsanUiRestoreMatch {
     if ($ui.BackupSource) {
         $mode = if ($ui.PreferredType -eq 'WIFI') { '무선' } else { '유선' }
         $allocation = if ($ui.BackupSource.Data.IsDHCP) { ' · DHCP' }
-        $lines += "원본 $($ui.BackupSource.Data.ComputerName)  ·  $mode$allocation"
+        $lines += "원본 $($ui.BackupSource.Data.ComputerName)$allocation"
+        $model = if ($ui.PreferredModel) { " · $($ui.PreferredModel)" }
+        $lines += "백업 어댑터 $mode$model"
     }
     if ($ui.LookupNormalized) { $lines += '입력한 관리번호의 끝자리 _를 제거했습니다.' }
     $lines += if ($record) { Format-AsanUiAssetRecord $record }
@@ -1084,6 +1134,58 @@ function Show-AsanUiRegistration {
     }
 }
 
+function Select-AsanUiWifiInstaller {
+    @(Select-AsanUiFile '무선 자동설정 파일 선택' '무선 자동설정 (*.exe, *.xml)|WiFi(ASAN)_자동설정.exe;자동설정.exe;*자동설정*.exe;Wi-Fi-ASAN.xml')[0]
+}
+
+function Start-AsanUiWifiSetup {
+    $ui = $script:AsanGui
+    if ($ui.Active -or $ui.RestoreJob -or -not $ui.Wifi) { return }
+    $missing = @(Get-AsanMissingSiteSetting -Feature Wifi)
+    if ($missing.Count) {
+        Show-AsanUiMissingConfig -Missing $missing
+        return
+    }
+    $selected = $ui.Fields.Adapter.SelectedItem
+    $nic = if ($selected.Type -eq 'WIFI') { $selected.Nic } else { $ui.Wifi }
+    $ui.WifiSetupJob = @{ Index = [int]$nic.ifIndex; Guid = $nic.InterfaceGuid; Type = 'WIFI' }
+    $ui.RestoreProgress = ''
+    Start-AsanUiTask '무선 자동설정 파일을 찾는 중입니다.' 'Find-AsanWifiSetupExe' @{ AllowProfile = $true } {
+        param($installer)
+        $ui = $script:AsanGui
+        if (-not $installer) { $installer = Select-AsanUiWifiInstaller }
+        if (-not $installer) {
+            $ui.WifiSetupJob = $null
+            Set-AsanUiStatus '무선 자동설정 파일을 선택하지 않았습니다.' -Log
+            return
+        }
+        $ui.RestoreProgress = '무선 어댑터를 활성화하고 지정 SSID 연결을 시도하는 중입니다.'
+        Start-AsanUiTask $ui.RestoreProgress 'Get-AsanGuiLinkGate' @{
+            Job = $ui.WifiSetupJob; PrepareWifi = $true; Installer = $installer
+        } {
+            param($result)
+            $ui = $script:AsanGui
+            if ($result.Status -eq 'Ready') { Complete-AsanUiWifiSetup $result; return }
+            $ui.WifiAuthenticating = $true
+            $ui.RestoreProgress = 'Windows Wi-Fi에서 802.1X 사번과 암호를 입력하세요.'
+            Start-AsanUiTask "[$TargetWifiSSID] 연결 확인 중 · $($ui.RestoreProgress)" 'Get-AsanGuiLinkGate' @{
+                Job = $ui.WifiSetupJob; WaitForWifi = $true; WifiWaitSeconds = 60
+            } { param($result) Complete-AsanUiWifiSetup $result }
+        }
+    }
+}
+
+function Complete-AsanUiWifiSetup {
+    param($Result)
+    $ui = $script:AsanGui
+    $guid = $ui.WifiSetupJob.Guid
+    $ui.WifiSetupJob = $null
+    $ui.WifiAuthenticating = $false
+    $ui.RestoreProgress = if ($Result.Status -eq 'Ready') { "Wi-Fi 연결 확인 · $($Result.Link)" }
+        else { "[$TargetWifiSSID] 연결을 확인하지 못했습니다. Windows Wi-Fi에서 인증을 완료하고 다시 확인하세요." }
+    Start-AsanUiRefresh -WifiGuid $guid -Status $ui.RestoreProgress
+}
+
 function Start-AsanUiRestore {
     $ui = $script:AsanGui
     if ($ui.Active -or $ui.RestoreJob) { return }
@@ -1168,7 +1270,7 @@ function Resolve-AsanUiLinkGate {
             $choice = Show-AsanUiDecision "$ssidLabel 무선 연결" $message $options
             if ($choice -in 'Yes','No') {
                 if ($choice -eq 'No' -or -not $ui.WifiInstaller) {
-                    $selected = @(Select-AsanUiFile '자동설정.exe 선택' '자동설정.exe|자동설정.exe')[0]
+                    $selected = Select-AsanUiWifiInstaller
                     if ($selected) { $ui.WifiInstaller = $selected }
                     else { Start-AsanUiLinkGate; return }
                 }

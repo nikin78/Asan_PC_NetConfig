@@ -104,12 +104,14 @@ function Save-GuiScreenshot {
 
 $mock = {
     function Get-AsanGuiSnapshot {
-        param([switch]$LoadDb)
+        param([switch]$LoadDb, [string]$BackupGuid, [string]$WifiGuid)
         Start-Sleep -Milliseconds 450
-        if (-not $LoadDb -or [Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'STA snapshot dispatch failed.' }
+        if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'STA snapshot dispatch failed.' }
         Write-Host 'Mock NetClient6 probe finished'
-        $wired = [pscustomobject]@{ Name = 'Ethernet'; Status = 'Disconnected'; ifIndex = 7; InterfaceGuid = [guid]::NewGuid(); InterfaceDescription = 'Intel LAN'; NdisPhysicalMedium = '802.3' }
-        $wifi = [pscustomobject]@{ Name = 'Wi-Fi'; Status = 'Up'; ifIndex = 8; InterfaceGuid = [guid]::NewGuid(); InterfaceDescription = 'Intel Wireless'; NdisPhysicalMedium = 'Native 802.11' }
+        $wired = [pscustomobject]@{ Name = 'Ethernet'; Status = 'Disconnected'; ifIndex = 7; InterfaceGuid = 'df27852f-5afd-4371-8b4d-e9517991fba0'; InterfaceDescription = 'Intel LAN'; NdisPhysicalMedium = '802.3' }
+        $wifi = [pscustomobject]@{ Name = 'Wi-Fi'; Status = 'Up'; ifIndex = 8; InterfaceGuid = '2b5b255a-7c6c-44e4-a9df-f3dc8d980100'; InterfaceDescription = 'Intel Wireless'; NdisPhysicalMedium = 'Native 802.11' }
+        $secondWifi = [pscustomobject]@{ Name = 'Wi-Fi 2'; Status = 'Disconnected'; ifIndex = 9; InterfaceGuid = 'd1740490-2a6c-47e0-b6a8-860607fd567e'; InterfaceDescription = 'Example Wireless'; InterfaceType = 71 }
+        if ($WifiGuid -and $WifiGuid -ne $secondWifi.InterfaceGuid) { throw 'Wrong Wi-Fi adapter refreshed.' }
         $recordA = [pscustomobject]@{ OldID = 'C249800H3'; NewID = 'C269803D8'; DB_IP = '192.0.2.42'; Dept = '예시부서 A'; Location = '예시장소 A'; WorkType = '교체'; Shift = '주간'; ReissuedFlag = $true }
         $recordB = [pscustomobject]@{ OldID = 'C149811HD'; NewID = 'C269808D8'; DB_IP = '192.0.2.42'; Dept = '예시부서 B'; Location = '예시장소 B'; WorkType = '교체'; Shift = '야간'; ReissuedFlag = $false }
         $recordList = [Collections.Generic.List[object]]::new()
@@ -118,22 +120,53 @@ $mock = {
         [pscustomobject]@{
             Info = [pscustomobject]@{
                 ComputerName = 'C249800H3'; PendingName = 'C269803D8'; Workgroup = 'EXAMPLE-WG'
-                ConnectionType = 'WIRED'; IsCableUnplugged = $true; IsDHCP = $true
+                ConnectionType = 'WIRED'; IsCableUnplugged = $true; IsDHCP = $true; AdapterIndex = 7; AdapterModel = 'Intel LAN'
                 IPAddress = '192.0.2.42'; Gateway = '192.0.2.1'; ActualSubnetMask = $FixedSubnetMask; AdapterName = 'Ethernet'; WifiSSID = ''
             }
-            Devices = @($wired,$wifi); Wired = $wired; Wifi = $wifi; WifiStatus = [pscustomobject]@{ Connected = $true; SSID = 'Example-WiFi' }
+            Devices = @($wired,$wifi,$secondWifi); Wired = $wired
+            Wifi = if ($WifiGuid) { $secondWifi } else { $wifi }
+            WifiStatus = [pscustomobject]@{ Connected = [bool]$WifiGuid; SSID = if ($WifiGuid) { 'Example-WiFi' } }
+            ExcludedAdapters = [pscustomobject]@{
+                Bluetooth = [pscustomobject]@{ Count = 1; Names = @('Bluetooth LAN') }
+                Virtual = [pscustomobject]@{ Count = 0; Names = @() }
+                VPN = [pscustomobject]@{ Count = 0; Names = @() }
+                Other = [pscustomobject]@{ Count = 0; Names = @() }
+            }
+            BackupInfo = if ($BackupGuid -eq $secondWifi.InterfaceGuid) {
+                [pscustomobject]@{ ComputerName = 'C249800H3'; AdapterIndex = 9; AdapterModel = 'Example Wireless'; IPAddress = '192.0.2.44' }
+            } else { $null }
             NetClient = [pscustomobject]@{ NetClientAssetId='C249800H3'; NetClientEmpId='90000001'; NetClientDetailLoc='예시 상세 위치' }
             Locations = @([pscustomobject]@{ Label = '바탕화면'; Path = 'C:\Test' })
             Backups = @()
-            Db = [pscustomobject]@{
+            Db = if ($LoadDb) { [pscustomobject]@{
                 Records = @($recordA,$recordB); ByOldId = @{ C249800H3=$recordA; C149811HD=$recordB }; ByIp = @{ '192.0.2.42'=$recordList }
-                Status = '내장 DB 연결됨 (RAM / 총 9,846대 / 교체매칭 5082건)'
-            }
+                Status = '내장 DB 연결됨 (RAM / 총 2대 / 교체매칭 2건)'
+            } } else { $null }
         }
     }
 
+    function Find-AsanWifiSetupExe {
+        param([switch]$AllowProfile)
+        if (-not $AllowProfile) { throw 'Wi-Fi discovery must consider XML fallback.' }
+    }
+
+    function Read-AsanGuiBackupAdapter {
+        param($Job, $ComputerInfo)
+        if ($Job.Index -ne 9) { throw 'Wrong adapter read for backup.' }
+        [pscustomobject]@{ AdapterIndex = 9; AdapterModel = 'Example Wireless'; IPAddress = '192.0.2.44'; ComputerName = $ComputerInfo.ComputerName }
+    }
+
     function Get-AsanGuiLinkGate {
-        param($Job, [switch]$PrepareWifi, [switch]$Reconnect, [switch]$WaitForWifi, [string]$Installer)
+        param($Job, [switch]$PrepareWifi, [switch]$Reconnect, [switch]$WaitForWifi, [string]$Installer, [int]$WifiWaitSeconds)
+        if ($Job.Type -eq 'WIFI') {
+            if ($Job.Index -ne 9) { throw 'Wrong adapter prepared for Wi-Fi.' }
+            if ($WaitForWifi -and $WifiWaitSeconds -eq 60 -and -not $Installer) {
+                Start-Sleep -Milliseconds 450
+                return [pscustomobject]@{ Status = 'Ready'; Link = 'Example-WiFi' }
+            }
+            if ($PrepareWifi -and $Installer -like '*WiFi(ASAN)_자동설정.exe') { return [pscustomobject]@{ Status = 'Wifi' } }
+            throw 'Unexpected standalone Wi-Fi sequence.'
+        }
         if ($PrepareWifi -or $Reconnect -or $WaitForWifi -or $Installer) { throw 'Wired restore entered Wi-Fi setup.' }
         if ($Job.Name -ne 'C269803D8' -or $Job.Gateway -ne '192.0.2.1' -or $Job.Type -ne 'WIRED') { throw 'Incorrect restore job.' }
         [pscustomobject]@{ Status='Ready' }
@@ -165,6 +198,20 @@ $mock = {
 function Show-AsanUiError {
     param($Failure)
     $script:guiTest.Error = $Failure
+}
+
+function Select-AsanUiWifiInstaller {
+    $script:guiTest.ManualWifiFile = $true
+    'C:\Fixture\WiFi(ASAN)_자동설정.exe'
+}
+
+function Copy-AsanUiText {
+    param([string]$Text)
+    $script:guiTest.CopiedEmployee = $Text
+}
+
+function Hide-AsanGuiConsole {
+    throw 'The WinForms smoke test must leave the console visible.'
 }
 
 function Confirm-AsanUi {
@@ -206,8 +253,46 @@ $timer.Add_Tick({
         if ($script:guiTest.Error) { throw $script:guiTest.Error }
         if ($ui.StartupError) { throw $ui.StartupError }
         if ((Get-Date) -gt $script:guiTest.Deadline) { throw 'GUI test timed out.' }
-        if ($ui.Active) { $script:guiTest.Ticks++; return }
+        if ($ui.Active) {
+            $script:guiTest.Ticks++
+            if ($ui.WifiAuthenticating -and -not $script:guiTest.CopiedEmployee) {
+                Assert-Gui ($ui.WifiCopyId.Visible -and $ui.RestoreNotice.Text -match '802\.1X') 'Wi-Fi shows Windows authentication and the copy button during polling'
+                $ui.WifiCopyId.PerformClick()
+            }
+            return
+        }
         if (-not $ui.Info) { return }
+        if (-not $script:guiTest.BackupAdapterStarted) {
+            $script:guiTest.BackupAdapterStarted = $true
+            Assert-Gui ($ui.BackupAdapter.Enabled -and $ui.BackupAdapter.SelectedItem.Nic.ifIndex -eq 7 -and
+                @($ui.Preview.Rows | Where-Object { $_.Cells[1].Value -like '*Bluetooth LAN*' }).Count -eq 1) 'Backup displays the primary adapter and excluded Bluetooth summary'
+            $ui.BackupAdapter.SelectedIndex = 2
+            Start-AsanUiBackupAdapterRead
+            return
+        }
+        if (-not $script:guiTest.WifiStarted) {
+            $script:guiTest.WifiStarted = $true
+            Assert-Gui ($ui.BackupInfo.IPAddress -eq '192.0.2.44' -and $ui.BackupInfo.AdapterIndex -eq 9) 'Changing the backup adapter updates the captured IPv4'
+            $ui.Tabs.SelectedIndex = 1
+            $ui.BackupSource = [pscustomobject]@{
+                File = [pscustomobject]@{ FullName = 'C:\Fixture\backup.json'; Name = 'backup.json' }
+                Data = [pscustomobject]@{
+                ComputerName = 'C249800H3'; Workgroup = 'EXAMPLE-WG'; IPAddress = '192.0.2.42'; Gateway = '192.0.2.1'
+                ConnectionType = 'WIFI'; OldAdapterModel = 'Example Wireless'; NetClientEmpId = '90000001'
+            } }
+            Initialize-AsanUiRestoreField
+            Assert-Gui ($ui.Fields.Adapter.SelectedItem.Label -eq '[무선] Wi-Fi 2 · Example Wireless · 미연결' -and
+                $ui.RestoreMatch.Text -like '*백업 어댑터 무선 · Example Wireless*' -and $ui.WifiSetupButton.Enabled) 'Restore recommends the backup model and enables Wi-Fi preparation'
+            $ui.WifiSetupButton.PerformClick()
+            return
+        }
+        if (-not $script:guiTest.WifiChecked) {
+            $script:guiTest.WifiChecked = $true
+            Assert-Gui ($script:guiTest.ManualWifiFile -and $script:guiTest.CopiedEmployee -eq '90000001' -and
+                $ui.Links.Text -like '*Example-WiFi*' -and $ui.RestoreNotice.Text -like 'Wi-Fi 연결 확인*' -and -not $ui.WifiCopyId.Visible) 'Manual Wi-Fi file selection, employee copy and automatic status refresh complete'
+            $ui.BackupSource = $null
+            Initialize-AsanUiRestoreField
+        }
         if ($script:guiTest.Restore) {
             $modal = @([Windows.Forms.Application]::OpenForms | Where-Object { $_.Owner -eq $ui.Form })[0]
             if ($modal -and $modal.Text -match $SupportExt) {
@@ -244,7 +329,7 @@ $timer.Add_Tick({
         }
         $src.Stop()
         Assert-Gui ($script:guiTest.Ticks -gt 1 -and $ui.Log.Text.Contains('Mock NetClient6 probe finished')) 'Worker runs on STA and the UI timer keeps ticking'
-        Assert-Gui ($ui.Tabs.TabPages.Count -eq 4 -and $ui.Preview.Rows.Count -eq 21) 'Four tabs and NetClient6 preview populated'
+        Assert-Gui ($ui.Tabs.TabPages.Count -eq 4 -and $ui.Preview.Rows.Count -eq 27) 'Four tabs and NetClient6 preview populated'
         Assert-Gui ($ui.Model.Text -like 'H3*재활용' -and $ui.Warning.Visible -and $ui.Dhcp.Text -like 'DHCP*') 'Model, disconnected LAN and DHCP badges render'
         $ui.Tabs.SelectedIndex = 1
         $ui.Lookup.Text = '192.0.2.42'

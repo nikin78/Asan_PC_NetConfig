@@ -88,19 +88,35 @@ function Read-CleanAssetCsv {
     while (-not $Parser.EndOfData) {
         $cells = $Parser.ReadFields()
         if ($canonical -and $cells.Count -eq 8) {
-            for ($i = 0; $i -lt 8; $i++) {
-                $cells[$i] = $cells[$i].Trim()
-                if ($cells[$i].StartsWith('#') -and $cells[$i] -match $script:AssetCellErrorPattern) { $cells[$i] = '' }
-            }
+            # TextFieldParser trims unquoted fields. Trim quoted cells and
+            # normalize spreadsheet error values only when the row contains one.
             $old, $new, $reissued, $work, $shift, $dept, $location, $ip = $cells
+            $old = $old.Trim().ToUpperInvariant()
+            if ($old.StartsWith('#') -and $old -match $script:AssetCellErrorPattern) { continue }
+            $old = $old.TrimEnd('_')
+            if (-not $old) { continue }
+            $new = $new.Trim().ToUpperInvariant()
+            if ($new -notmatch $RawAssetRegex) { $new = '' }
+            $ip = $ip.Trim()
+            if (-not (Test-ValidIPv4 -Ip $ip)) { $ip = '' }
+            if ($work.Contains('#') -or $shift.Contains('#') -or $dept.Contains('#') -or $location.Contains('#')) {
+                $work = ConvertTo-AssetCellText $work
+                $shift = ConvertTo-AssetCellText $shift
+                $dept = ConvertTo-AssetCellText $dept
+                $location = ConvertTo-AssetCellText $location
+            }
+            $record = [pscustomobject]@{
+                OldID = $old; NewID = $new.TrimEnd('_'); ReissuedFlag = ($reissued.Trim() -ieq 'Y' -or $new.EndsWith('_'))
+                WorkType = $work.Trim(); Shift = $shift.Trim(); Dept = $dept.Trim(); Location = $location.Trim(); DB_IP = $ip
+            }
         } else {
             $values = Get-AssetRowValueMap -Columns $columns -Cells $cells
             $old, $new, $reissued, $work = $values.OldID, $values.NewID, $values.ReissuedFlag, $values.WorkType
             $shift, $dept, $location, $ip = $values.Shift, $values.Dept, $values.Location, $values.DB_IP
+            if (-not $old -or -not $old.TrimEnd('_')) { continue }
+            $record = New-AssetDbRecord -OldId $old -NewId $new -Reissued ($reissued -ieq 'Y') `
+                -WorkType $work -Shift $shift -Dept $dept -Location $location -IpAddress $ip
         }
-        if (-not $old -or -not $old.TrimEnd('_')) { continue }
-        $record = New-AssetDbRecord -OldId $old -NewId $new -Reissued ($reissued -ieq 'Y') `
-            -WorkType $work -Shift $shift -Dept $dept -Location $location -IpAddress $ip
         if ($records.ContainsKey($record.OldID)) { Merge-AssetDbRecord -Records $records -Record $record }
         else { $records[$record.OldID] = $record }
     }
